@@ -63,7 +63,7 @@ from audio_engine import (
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("rubpy").setLevel(logging.WARNING)
 logging.getLogger("rubpy.client").setLevel(logging.WARNING)
-print("[Main] Loaded main.py v2.15_clean_meta", flush=True)
+print("[Main] Loaded main.py v2.17_radio_clean", flush=True)
 
 # الگوهای پیش‌کامپایل‌شده برای پردازش سریع دستورات
 RE_YT_URL = re.compile(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/[^\s]+", re.I)
@@ -481,7 +481,7 @@ def build_progress_text(title, source, elapsed, duration, status="در حال پ
     ch_line = f"\n📢 کانال رسمی: {channel}" if channel else ""
     dur_label = format_time(duration) if duration and duration > 0 else "LIVE"
     timeline_line = (
-        f"{format_time(elapsed)} {prog_bar} 🔴 LIVE"
+        f"⏱ {format_time(elapsed)} • پخش زنده"
         if (is_radio and not duration)
         else f"{format_time(elapsed)} {prog_bar} {dur_label} ({pct}%)"
     )
@@ -594,10 +594,10 @@ HELP_TEXT = f"""🎧 𝗠𝘂𝘀𝗶𝗰 𝗕𝗼𝘁 • راهنمای دست
 ┊ کیفیت + 128 / 192 / 256 / 320
 ┊ ریست صدا
 
-📻 رادیو آنلاین (۱۰۴ شبکه صداوسیما + خارجی)
-┊ لیست رادیو (۱۰۴ شبکه) | رادیو استانی | رادیو نما | رادیو فارسی آنلاین | رادیو خارجی
-┊ سرچ رادیو + نام یا ژانر (جوان، ورزش، لوفای...)
-┊ پخش رادیو + شماره (۱ تا ۱۰۴) / نام / لینک (یا ریپلای)
+📻 رادیو آنلاین (شبکه‌های فعال روی سرور + خارجی)
+┊ لیست رادیو (۱۷ شبکه سراسری) | رادیو فارسی آنلاین | رادیو خارجی
+┊ سرچ رادیو + نام یا ژانر (جوان، آوا، ورزش، لوفای...)
+┊ پخش رادیو + شماره (۱ تا ۱۷) / نام / لینک (یا ریپلای)
 ┊ افزودن رادیو نام ایستگاه | لینک (ادمین)
 ┊ حذف رادیو + نام یا شماره (ادمین)
 
@@ -846,7 +846,7 @@ async def live_progress_updater(client, chat_guid, reply, message_id, title, sou
                     last_rendered = text
                 except Exception:
                     pass
-            base_sleep = 20.0 if (is_live_radio and not duration) else 5.0
+            base_sleep = 30.0 if (is_live_radio and not duration) else 5.0
             if duration and not p.paused:
                 remaining_sec = max(0.25, (duration - elapsed) / max(0.5, float(p.speed or 1.0)))
                 await asyncio.sleep(min(base_sleep, remaining_sec))
@@ -1587,16 +1587,6 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         p.last_search[user_guid] = stations
         return await reply(_format_irib_list_lines(stations, header="◄ لیست رادیو 〔 📻 〕"))
 
-    if t in ("لیست رادیو استانی", "رادیو استانی", "رادیوهای استانی"):
-        stations = get_irib_radio_catalog(custom_stations=db.get_custom_radios(), category="provincial")
-        p.last_search[user_guid] = stations
-        return await reply(_format_irib_list_lines(stations, header="◄ لیست رادیوهای استانی 〔 📻 〕"))
-
-    if t in ("لیست رادیو نما", "رادیو نما", "رادیونما", "لیست نما", "نماها"):
-        stations = get_irib_radio_catalog(custom_stations=db.get_custom_radios(), category="nama")
-        p.last_search[user_guid] = stations
-        return await reply(_format_irib_list_lines(stations, header="◄ لیست رادیو نما 〔 📺 〕"))
-
     if t in ("لیست رادیو خارجی", "رادیو خارجی", "رادیوهای خارجی"):
         stations = get_builtin_radio_stations(custom_stations=db.get_custom_radios())
         p.last_search[user_guid] = stations
@@ -1619,7 +1609,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             matches = match_irib_stations(q_rad, custom_stations=db.get_custom_radios(), max_results=1)
             st = matches[0] if matches else None
         if not st:
-            return await reply("⚠️ ایستگاهی با این شماره یا نام در لیست ۱ تا ۱۰۴ پیدا نشد.")
+            return await reply("⚠️ ایستگاهی با این شماره یا نام در لیست رادیو پیدا نشد.")
         await reply(f"🧪 در حال تست اتصال بدون پروکسی برای «{st['title']}» ...")
         res = await asyncio.to_thread(test_irib_station_connectivity, st, db.get_custom_radios())
         lines = [
@@ -1704,7 +1694,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                         country=st.get("country") or "", bitrate=st.get("bitrate") or 0,
                     )
                 return
-            return await reply("⚠️ شماره ایستگاه معتبر نیست؛ عدد بین ۱ تا ۱۰۴ وارد کنید یا «لیست رادیو» را ببینید.")
+            return await reply("⚠️ شماره ایستگاه معتبر نیست؛ عدد بین ۱ تا ۱۷ وارد کنید یا «لیست رادیو» را ببینید.")
         # ابتدا تطبیق فوری با ۱۰۴ شبکه صداوسیما (بدون معطلی برای جست‌وجوی خارجی)
         irib_matches = match_irib_stations(query, custom_stations=db.get_custom_radios(), max_results=3)
         if irib_matches:
@@ -2579,7 +2569,7 @@ class KeepAliveHandler(BaseHTTPRequestHandler):
             relays_count = len(RADIO_RELAYS)
         payload = {
             "status": "ok",
-            "version": "v2.15_clean_meta",
+            "version": "v2.17_radio_clean",
             "uptime_sec": int(time.time() - BOT_START_TS),
             "active_playbacks": len(ACTIVE_TASKS),
             "active_radio_relays": relays_count,
