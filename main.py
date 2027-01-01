@@ -51,7 +51,7 @@ from audio_engine import (
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("rubpy").setLevel(logging.WARNING)
 logging.getLogger("rubpy.client").setLevel(logging.WARNING)
-print("[Main] Loaded main.py v2.6_railway", flush=True)
+print("[Main] Loaded main.py v2.7_railway_radio", flush=True)
 
 # الگوهای پیش‌کامپایل‌شده برای پردازش سریع دستورات
 RE_YT_URL = re.compile(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/[^\s]+", re.I)
@@ -1419,7 +1419,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         if not stations:
             return await reply(f"✕ ایستگاه رادیویی برای «{query}» پیدا نشد.")
         p.last_search[user_guid] = stations
-        candidates = stations[:3]
+        candidates = stations[:6]
         for idx_c, st in enumerate(candidates):
             is_last = idx_c == len(candidates) - 1
             ok = await play_radio_stream(
@@ -2378,7 +2378,7 @@ if __name__ == "__main__":
         def _build_body(self):
             payload = {
                 "status": "ok",
-                "version": "v2.6_railway",
+                "version": "v2.7_railway_radio",
                 "uptime_sec": int(time.time() - BOT_START_TS),
                 "active_playbacks": len(ACTIVE_TASKS),
                 "poll_ok": HEALTH_STATE["poll_ok"],
