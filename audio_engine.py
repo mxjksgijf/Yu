@@ -23,15 +23,16 @@ DOWNLOAD_DIR = (
     or ("/tmp/yyrz_downloads" if IS_RAILWAY else "downloads")
 )
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-print(f"[AudioEngine] Loaded v2.20_gfw_music_core (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
+print(f"[AudioEngine] Loaded v2.23_studio_gfw_radio (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
 
 DEFAULT_AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "320k").strip() or "320k"
-# پیش‌فرض خاموش تا همه آهنگ‌ها دقیقاً مثل سورس اصلی با 48kHz / 320k و بدون هدر VBR/ID3v2 تمیز شوند
+# پیش‌فرض خاموش تا همه آهنگ‌ها با 48kHz / 320k و بدون هدر VBR/ID3v2 یکدست و بدون خش شوند
 FAST_MP3_PASSTHROUGH = os.getenv("FAST_MP3_PASSTHROUGH", "0").strip().lower() in ("1", "true", "yes")
 PARSSOURCE_ONLY = os.getenv("PARSSOURCE_ONLY", "0").strip().lower() in ("1", "true", "yes")
-FFMPEG_THREADS = str(max(0, min(8, int(os.getenv("FFMPEG_THREADS", "4") or 4))))
+# بهینه‌سازی اختصاصی Railway: 2 ترد برای تبدیل فایل و 1 ترد برای رادیو تا CPU دچار گلوگاه و قطع‌وصلی نشود
+FFMPEG_THREADS = str(max(1, min(8, int(os.getenv("FFMPEG_THREADS", "2" if IS_RAILWAY else "4") or (2 if IS_RAILWAY else 4)))))
 RADIO_FFMPEG_THREADS = str(max(1, min(4, int(os.getenv("RADIO_FFMPEG_THREADS", "1") or 1))))
-MAX_CACHED_DOWNLOADS = max(2, int(os.getenv("MAX_CACHED_DOWNLOADS", "6" if IS_RAILWAY else "8") or 6))
+MAX_CACHED_DOWNLOADS = max(2, int(os.getenv("MAX_CACHED_DOWNLOADS", "4" if IS_RAILWAY else "8") or 4))
 COOKIES_FILE = ""
 
 UA_DESKTOP = (
@@ -52,7 +53,7 @@ _RE_IMAGE_EXT = re.compile(r"\.(?:jpg|jpeg|png|webp|gif|svg|ico)(?:\?|$)", re.I)
 
 _CACHE_LOCK = threading.Lock()
 _STATE_LOCK = threading.Lock()
-_HARD_TIMEOUT_POOL = ThreadPoolExecutor(max_workers=max(2, min(8, int(os.getenv("DOWNLOAD_WORKERS", "4") or 4))), thread_name_prefix="audio_dl")
+_HARD_TIMEOUT_POOL = ThreadPoolExecutor(max_workers=max(2, min(6, int(os.getenv("DOWNLOAD_WORKERS", "2" if IS_RAILWAY else "4") or 2))), thread_name_prefix="audio_dl")
 
 _GOOGLE_SEARCH_CACHE = {}
 _RADIO_SEARCH_CACHE = {}
@@ -483,8 +484,8 @@ def convert_video_to_mp3(video_path, mp3_path=None, bitrate=None, force_reencode
         return [
             "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS,
             "-i", str(video_path), "-vn",
-            "-af", "aresample=48000:async=1:first_pts=0,highpass=f=25,alimiter=limit=0.95:attack=5:release=50",
-            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "2",
+            "-af", "aresample=48000:async=1:first_pts=0,highpass=f=22,alimiter=limit=0.95:attack=5:release=50",
+            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "4",
             "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
             str(out_file),
         ]
@@ -517,17 +518,17 @@ def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
 
 
 def build_radio_ffmpeg_filter(volume=100, bass=0, treble=0):
-    """فیلتر صدای استودیویی رادیو زنده (هم‌تراز با پخش آهنگ: 48kHz استریو، بدون کلیپینگ و خط‌وخش)."""
-    vol = (max(1, min(200, float(volume))) / 100.0) * 0.92
+    """فیلتر صدای استودیویی رادیو زنده (320k / 48kHz استریو، شفاف، پرحجم و بدون کلیپینگ و خط‌وخش)."""
+    vol = (max(1, min(200, float(volume))) / 100.0) * 0.95
     bass_db = (max(0, min(100, float(bass))) / 100.0) * 15.0
     treble_db = (max(0, min(100, float(treble))) / 100.0) * 15.0
 
-    filters = ["aresample=48000:async=1:first_pts=0", "highpass=f=25", f"volume={vol:.3f}"]
+    filters = ["aresample=48000:async=1:first_pts=0", "highpass=f=22", f"volume={vol:.3f}"]
     if bass_db > 0:
         filters.append(f"bass=g={bass_db:.1f}:f=95:w=0.6")
     if treble_db > 0:
         filters.append(f"treble=g={treble_db:.1f}:f=3200:w=0.6")
-    filters.append("alimiter=limit=0.90:attack=5:release=60")
+    filters.append("alimiter=limit=0.94:attack=5:release=60")
     return ",".join(filters)
 
 
@@ -541,7 +542,7 @@ def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, 
             cmd += ["-ss", str(seek_sec)]
         cmd += [
             "-i", str(input_file), "-vn", "-af", af,
-            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "2",
+            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "4",
             "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
             str(out_file),
         ]
@@ -566,7 +567,7 @@ def apply_8d_ffmpeg(input_file, output_file=None, bitrate=None):
                 "extrastereo=m=1.35,aecho=0.8:0.88:35:0.22,"
                 "aresample=48000:async=1:first_pts=0,alimiter=limit=0.95:attack=5:release=50"
             ),
-            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "2",
+            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "4",
             "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
             str(out_file),
         ]
@@ -1190,7 +1191,6 @@ def download_via_soundcloud_ytdlp(query_or_url, out_path=None, timeout_sec=22):
                 clean_q, out_prefix, timeout_sec=timeout_sec,
             )
         else:
-            # جست‌وجوی ۵ نتیجه و ردکردن خودکار ترک‌های دارای DRM و پیش‌نمایش ۳۰ ثانیه‌ای
             raw_file, title, duration = _run_ytdlp_cli(
                 f"scsearch5:{clean_q}",
                 out_prefix,
@@ -1224,11 +1224,9 @@ def download_audio(query_or_url, out_path=None, fallback_query=None, max_total_s
 
     low = target.lower()
 
-    # ۱) لینک اسپاتیفای
     if "open.spotify.com/" in low or "spotify.link/" in low:
         return download_spotify_audio(target, out_path=out_path)
 
-    # ۲) لینک ساندکلود
     if "soundcloud.com/" in low or "on.soundcloud.com/" in low:
         try:
             return download_via_soundcloud_ytdlp(target, out_path=out_path, timeout_sec=min(24, max(10, int(_remaining()))))
@@ -1239,21 +1237,16 @@ def download_audio(query_or_url, out_path=None, fallback_query=None, max_total_s
                 raise RuntimeError("این ترک در ساندکلود دارای قفل DRM است و قابل دریافت نیست؛ لطفاً نام آهنگ را با «پخش نام آهنگ» ارسال کنید.") from sc_err
             raise
 
-    # ۳) لینک استریم یا دانلود مستقیم GFwAPI
     if low.startswith(("http://", "https://")) and _is_gfw_url(low):
         return download_via_gfw_music(target, out_path=out_path, timeout_sec=max(15, int(_remaining())))
 
-    # ۴) لینک مستقیم فایل صوتی (MP3 / M4A / OGG / OPUS / WAV / FLAC)
     if low.startswith(("http://", "https://")) and _RE_DIRECT_AUDIO_EXT.search(low):
         return download_from_google_result(target, title=fallback_query or "", query=fallback_query or "", out_path=out_path)
 
-    # ۵) لینک یوتیوب (به‌طور کامل غیرفعال)
     if "youtube.com/" in low or "youtu.be/" in low:
         raise RuntimeError("پخش و دانلود از یوتیوب غیرفعال شده است؛ لطفاً نام آهنگ را ارسال کنید.")
 
-    # ۶) جست‌وجوی متنی عمومی: اولویت اول و اصلی GFwAPI (بدون یوتیوب و بدون پارس‌سورس)
     errors = []
-
     if _get_gfw_music_search_key() and _remaining() >= 8:
         try:
             gfw_budget = int(_remaining()) if PARSSOURCE_ONLY else min(32, int(_remaining()))
@@ -1500,7 +1493,7 @@ def resolve_spotify_metadata(spotify_url):
 
 
 def download_spotify_audio(query_or_url, out_path=None):
-    """پخش و دانلود اسپاتیفای از طریق Parssource / SoundCloud / Google (بدون یوتیوب)."""
+    """پخش و دانلود اسپاتیفای از طریق GFwAPI / SoundCloud / Google (بدون یوتیوب)."""
     target = (query_or_url or "").strip()
     if not target:
         raise RuntimeError("نام آهنگ یا لینک اسپاتیفای خالی است.")
@@ -1522,7 +1515,6 @@ def download_spotify_audio(query_or_url, out_path=None):
                 break
 
     errors = []
-    # ۱) دانلود مستقیم از GFwAPI
     if _get_gfw_music_search_key():
         for gfw_q in list(dict.fromkeys([display_title, target])):
             try:
@@ -1537,7 +1529,6 @@ def download_spotify_audio(query_or_url, out_path=None):
             except Exception as e:
                 errors.append(f"GFwAPI: {_mask_secret_url(e)}")
 
-    # ۲) دانلود مستقیم از SoundCloud
     if not PARSSOURCE_ONLY:
         for sc_q in list(dict.fromkeys([display_title, target])):
             try:
@@ -1552,7 +1543,6 @@ def download_spotify_audio(query_or_url, out_path=None):
             except Exception as e:
                 errors.append(f"SoundCloud: {e}")
 
-    # ۳) دانلود مستقیم از گوگل (در صورت تنظیم کلید API)
     if (not PARSSOURCE_ONLY) and (os.getenv("GOOGLE_API_KEY") or "").strip() and (os.getenv("GOOGLE_CSE_ID") or "").strip():
         try:
             g_res = search_google_web_music(display_title, max_results=4)
@@ -1662,7 +1652,6 @@ def download_8d_audio(query_or_url, out_path=None, fallback_query=None, alt_urls
                 if u.startswith(("http://", "https://")) and u not in candidate_urls:
                     candidate_urls.append(u)
 
-    # اولویت ۱: دانلود مستقیم لینک GFwAPI یا فایل صوتی و اعمال افکت 8D با FFmpeg
     src_file = ""
     for u in candidate_urls:
         if not (_RE_DIRECT_AUDIO_EXT.search(u.lower()) or _is_gfw_url(u)):
@@ -1688,7 +1677,6 @@ def download_8d_audio(query_or_url, out_path=None, fallback_query=None, alt_urls
                 except Exception:
                     _safe_remove(raw_file)
 
-    # اولویت ۲: استفاده از موتور دانلود هوشمند با عنوان آهنگ
     if not src_file:
         dl_term = fallback_query if (target.startswith(("http://", "https://")) and fallback_query) else (target or fallback_query)
         track = download_audio(dl_term, out_path=out_path, fallback_query=fallback_query)
@@ -1717,10 +1705,10 @@ def download_8d_audio(query_or_url, out_path=None, fallback_query=None, alt_urls
 
 
 # ==================== موتور پخش رادیو زنده (Radio-Browser + ایستگاه‌های منتخب + بافر دوگانه ضدقفل) ====================
-RADIO_BITRATE = os.getenv("RADIO_BITRATE", "256k").strip() or "256k"
-RADIO_PREBUFFER_KB = max(32, min(512, int(os.getenv("RADIO_PREBUFFER_KB", "160") or 160)))
-RADIO_START_BUFFER_SECONDS = max(15, min(60, int(os.getenv("RADIO_START_BUFFER_SECONDS", "25") or 25)))
-RADIO_BUFFER_SECONDS = max(15, min(120, int(os.getenv("RADIO_BUFFER_SECONDS", "25") or 25)))
+RADIO_BITRATE = os.getenv("RADIO_BITRATE", "320k").strip() or "320k"
+RADIO_PREBUFFER_KB = max(64, min(768, int(os.getenv("RADIO_PREBUFFER_KB", "256") or 256)))
+RADIO_START_BUFFER_SECONDS = max(15, min(60, int(os.getenv("RADIO_START_BUFFER_SECONDS", "22") or 22)))
+RADIO_BUFFER_SECONDS = max(15, min(120, int(os.getenv("RADIO_BUFFER_SECONDS", "30") or 30)))
 _RADIO_CUSTOM_MIRROR = os.getenv("RADIO_BROWSER_API", "").strip().rstrip("/")
 RADIO_BROWSER_MIRRORS = tuple(
     dict.fromkeys(
@@ -1951,7 +1939,10 @@ def get_irib_radio_catalog(custom_stations=None, category="all"):
     matched_custom_norms = set()
     results = []
 
-    for item in IRIB_RADIO_CATALOG:
+    if category == "intl":
+        return [dict(x) for x in get_builtin_radio_stations(custom_stations=None)]
+
+    for item in (IRIB_RADIO_CATALOG if category != "music" else ()):
         if category == "nama" and item["kind"] != "nama":
             continue
         if category == "provincial" and not (18 <= item["id"] <= 50):
@@ -1995,7 +1986,7 @@ def get_irib_radio_catalog(custom_stations=None, category="all"):
             "bitrate": 128,
         })
 
-    if category == "all":
+    if category in ("all", "music"):
         matched_urls = {r.get("url") for r in results if r.get("url")}
         next_id = len(IRIB_RADIO_CATALOG) + 1
         for item in NEDXCO_RADIO_CATALOG:
@@ -2856,7 +2847,7 @@ def _build_radio_ffmpeg_cmd(stream_url, out_target, volume=100, bass=0, treble=0
         "-vn", "-sn", "-dn", "-af", af,
         "-codec:a", "libmp3lame",
         "-b:a", br,
-        "-compression_level", "2",
+        "-compression_level", "5",
         "-ar", "48000", "-ac", "2",
         "-write_xing", "0", "-id3v2_version", "0",
     ]
@@ -2867,9 +2858,9 @@ def _build_radio_ffmpeg_cmd(stream_url, out_target, volume=100, bass=0, treble=0
 
 
 class RadioRelayStream:
-    """رله زنده محلی با بافر حافظه‌ای (Jitter Buffer) و اتصال مجدد خودکار بدون قطع شدن ویس‌چت."""
+    """رله زنده محلی با بافر حافظه‌ای ضدقطع (Jitter Buffer)، تخلیه ایمن stderr و اتصال مجدد خودکار برای Railway."""
 
-    def __init__(self, stream_url, volume=100, bass=0, treble=0, bitrate=None, prebuffer_bytes=None, max_buffer_bytes=1048576):
+    def __init__(self, stream_url, volume=100, bass=0, treble=0, bitrate=None, prebuffer_bytes=None, max_buffer_bytes=1572864):
         if not shutil.which("ffmpeg"):
             raise RuntimeError("برنامه ffmpeg روی سرور نصب نیست.")
         self.stream_url = str(stream_url)
@@ -2885,13 +2876,27 @@ class RadioRelayStream:
         self._chunks = deque()
         self._buffered_bytes = 0
         self._total_produced = 0
+        self._reconnects = 0
         self._stop_event = threading.Event()
         self._ready_event = threading.Event()
         self._fatal_error = None
         self._proc = None
         self._thread = threading.Thread(target=self._producer_loop, name="radio_relay", daemon=True)
 
-    def start(self, wait_timeout=12.0):
+    @property
+    def is_alive(self):
+        return (not self._stop_event.is_set()) and self._thread.is_alive()
+
+    @property
+    def buffered_kb(self):
+        with self._lock:
+            return int(self._buffered_bytes // 1024)
+
+    @property
+    def reconnect_count(self):
+        return self._reconnects
+
+    def start(self, wait_timeout=14.0):
         self._thread.start()
         if not self._ready_event.wait(timeout=float(wait_timeout)):
             err = self._fatal_error or "پاسخ صوتی از سرور رادیو در مهلت مجاز دریافت نشد."
@@ -2946,6 +2951,20 @@ class RadioRelayStream:
                     break
 
                 self._proc = proc
+                stderr_tail = deque(maxlen=6)
+
+                def _drain_stderr(pipe, tail_buf):
+                    try:
+                        for raw_ln in iter(pipe.readline, b""):
+                            txt = raw_ln.decode("utf-8", errors="ignore").strip()
+                            if txt:
+                                tail_buf.append(txt[:200])
+                    except Exception:
+                        pass
+
+                err_t = threading.Thread(target=_drain_stderr, args=(proc.stderr, stderr_tail), daemon=True)
+                err_t.start()
+
                 got_bytes_this_run = 0
                 try:
                     while not self._stop_event.is_set():
@@ -2955,7 +2974,6 @@ class RadioRelayStream:
                         got_bytes_this_run += len(data)
                         with self._cond:
                             while self._buffered_bytes >= self.max_buffer_bytes and not self._stop_event.is_set():
-                                # اگر مصرف‌کننده کند باشد یا هنوز وصل نشده باشد، تا آزادشدن جا صبر می‌کنیم
                                 self._cond.wait(timeout=0.25)
                             if self._stop_event.is_set():
                                 break
@@ -2966,36 +2984,32 @@ class RadioRelayStream:
                                 self._ready_event.set()
                             self._cond.notify_all()
                 finally:
-                    stderr_txt = ""
-                    try:
-                        if proc.stderr:
-                            stderr_txt = proc.stderr.read().decode("utf-8", errors="ignore")[:300]
-                    except Exception:
-                        pass
                     self._terminate_proc()
+                    err_t.join(timeout=0.5)
 
                 if self._stop_event.is_set():
                     break
 
+                stderr_txt = " | ".join(stderr_tail)
                 if got_bytes_this_run == 0 and not compat and ("unrecognized option" in stderr_txt.lower() or "option not found" in stderr_txt.lower()):
                     compat = True
                     continue
 
                 if got_bytes_this_run > 16384:
                     restarts = 0
+                    self._reconnects += 1
                 else:
                     restarts += 1
 
-                if restarts >= 5:
+                if restarts >= 6:
                     self._fatal_error = stderr_txt.strip() or "اتصال به استریم رادیو مکرراً قطع شد."
                     self._ready_event.set()
                     break
 
-                # اگر قبل از قطع کوتاه حداقل داده داشتیم، آماده شدن را اعلام کن تا مصرف‌کننده گیر نکند
                 if self._total_produced >= 8192 and not self._ready_event.is_set():
                     self._ready_event.set()
 
-                self._stop_event.wait(timeout=min(3.0, 0.5 * restarts + 0.3))
+                self._stop_event.wait(timeout=min(4.0, 0.6 * restarts + 0.4))
         finally:
             self._terminate_proc()
             self._ready_event.set()
@@ -3026,7 +3040,6 @@ class RadioRelayStream:
             self._chunks.clear()
             self._buffered_bytes = 0
             self._cond.notify_all()
-
 
 def start_radio_ffmpeg_relay(stream_url, fifo_path, volume=100, bass=0, treble=0, bitrate=None):
     """سازگاری عقب‌رو؛ استفاده داخلی جایگزین‌شده با RadioRelayStream."""
