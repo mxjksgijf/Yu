@@ -25,14 +25,14 @@ DOWNLOAD_DIR = (
     or ("/tmp/yyrz_downloads" if IS_RAILWAY else "downloads")
 )
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-print(f"[AudioEngine] Loaded v2.17_radio_clean (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
+print(f"[AudioEngine] Loaded v2.18_radio_hifi (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
 
 DEFAULT_AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "320k").strip() or "320k"
 # پیش‌فرض خاموش تا همه آهنگ‌ها دقیقاً مثل سورس اصلی با 48kHz / 320k و بدون هدر VBR/ID3v2 تمیز شوند
 FAST_MP3_PASSTHROUGH = os.getenv("FAST_MP3_PASSTHROUGH", "0").strip().lower() in ("1", "true", "yes")
 PARSSOURCE_ONLY = os.getenv("PARSSOURCE_ONLY", "0").strip().lower() in ("1", "true", "yes")
 FFMPEG_THREADS = str(max(0, min(8, int(os.getenv("FFMPEG_THREADS", "4") or 4))))
-RADIO_FFMPEG_THREADS = str(max(1, min(4, int(os.getenv("RADIO_FFMPEG_THREADS", "2") or 2))))
+RADIO_FFMPEG_THREADS = str(max(1, min(4, int(os.getenv("RADIO_FFMPEG_THREADS", "1") or 1))))
 MAX_CACHED_DOWNLOADS = max(2, int(os.getenv("MAX_CACHED_DOWNLOADS", "6" if IS_RAILWAY else "8") or 6))
 _DEFAULT_COOKIES_PATH = "/tmp/yyrz_cookies.txt" if IS_RAILWAY else "cookies.txt"
 COOKIES_FILE = os.getenv("COOKIES_FILE", _DEFAULT_COOKIES_PATH).strip() or _DEFAULT_COOKIES_PATH
@@ -585,7 +585,7 @@ def convert_video_to_mp3(video_path, mp3_path=None, bitrate=None, force_reencode
             "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS,
             "-i", str(video_path), "-vn",
             "-af", "aresample=48000:async=1:first_pts=0,highpass=f=25,alimiter=limit=0.95:attack=5:release=50",
-            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "7",
+            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "2",
             "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
             str(out_file),
         ]
@@ -617,6 +617,21 @@ def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
     return ",".join(filters)
 
 
+def build_radio_ffmpeg_filter(volume=100, bass=0, treble=0):
+    """فیلتر صدای استودیویی رادیو زنده (هم‌تراز با پخش آهنگ: 48kHz استریو، بدون کلیپینگ و خط‌وخش)."""
+    vol = (max(1, min(200, float(volume))) / 100.0) * 0.92
+    bass_db = (max(0, min(100, float(bass))) / 100.0) * 15.0
+    treble_db = (max(0, min(100, float(treble))) / 100.0) * 15.0
+
+    filters = ["aresample=48000:async=1:first_pts=0", "highpass=f=25", f"volume={vol:.3f}"]
+    if bass_db > 0:
+        filters.append(f"bass=g={bass_db:.1f}:f=95:w=0.6")
+    if treble_db > 0:
+        filters.append(f"treble=g={treble_db:.1f}:f=3200:w=0.6")
+    filters.append("alimiter=limit=0.90:attack=5:release=60")
+    return ",".join(filters)
+
+
 def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, treble=0, seek_sec=0, bitrate=None):
     af = build_ffmpeg_filter(volume, speed, bass, treble)
     br = str(bitrate or DEFAULT_AUDIO_BITRATE)
@@ -627,7 +642,7 @@ def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, 
             cmd += ["-ss", str(seek_sec)]
         cmd += [
             "-i", str(input_file), "-vn", "-af", af,
-            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "7",
+            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "2",
             "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
             str(out_file),
         ]
@@ -652,7 +667,7 @@ def apply_8d_ffmpeg(input_file, output_file=None, bitrate=None):
                 "extrastereo=m=1.35,aecho=0.8:0.88:35:0.22,"
                 "aresample=48000:async=1:first_pts=0,alimiter=limit=0.95:attack=5:release=50"
             ),
-            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "7",
+            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "2",
             "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
             str(out_file),
         ]
@@ -2276,8 +2291,8 @@ def download_8d_audio(query_or_url, out_path=None, fallback_query=None, alt_urls
 
 
 # ==================== موتور پخش رادیو زنده (Radio-Browser + ایستگاه‌های منتخب + بافر دوگانه ضدقفل) ====================
-RADIO_BITRATE = os.getenv("RADIO_BITRATE", "128k").strip() or "128k"
-RADIO_PREBUFFER_KB = max(24, min(256, int(os.getenv("RADIO_PREBUFFER_KB", "64") or 64)))
+RADIO_BITRATE = os.getenv("RADIO_BITRATE", "256k").strip() or "256k"
+RADIO_PREBUFFER_KB = max(32, min(512, int(os.getenv("RADIO_PREBUFFER_KB", "160") or 160)))
 RADIO_START_BUFFER_SECONDS = max(15, min(60, int(os.getenv("RADIO_START_BUFFER_SECONDS", "25") or 25)))
 RADIO_BUFFER_SECONDS = max(15, min(120, int(os.getenv("RADIO_BUFFER_SECONDS", "25") or 25)))
 _RADIO_CUSTOM_MIRROR = os.getenv("RADIO_BROWSER_API", "").strip().rstrip("/")
@@ -2398,6 +2413,32 @@ IRIB_RADIO_CATALOG = (
     {"id": 15, "title": "رادیو ترتیل", "slug": "tartil", "ch": 26, "kind": "radio", "aliases": ("ترتیل", "radio tartil"), "rb": ("IRIB Radio Tartil", "Radio Tartil")},
     {"id": 16, "title": "رادیو تلاوت", "slug": "telavat", "ch": 25, "kind": "radio", "aliases": ("تلاوت", "radio telavat"), "rb": ("IRIB Radio Telavat", "Radio Telavat")},
     {"id": 17, "title": "رادیو مقاومت", "slug": "moghavemat", "ch": 27, "kind": "radio", "aliases": ("مقاومت", "radio moghavemat"), "rb": ("IRIB Radio Moghavemat", "Moghavemat")},
+)
+
+# ==================== کاتالوگ دائمی ۲۰ ایستگاه موزیک فارسی (ثابت در سورس و مقاوم در برابر ری‌دیپلوی) ====================
+NEDXCO_RADIO_CATALOG = (
+    {"id": 18, "title": "رادیو هایده", "url": "https://radio.nedxco.ir:8443/hayedeh.mp3", "genre": "موزیک فارسی 🎵", "aliases": ("هایده", "hayedeh", "radio hayedeh")},
+    {"id": 19, "title": "رادیو سپهر خلسه", "url": "https://radio.nedxco.ir:8443/sepehrkhalse.mp3", "genre": "رپ فارسی 🎤", "aliases": ("سپهر خلسه", "خلسه", "sepehr khalse", "khalse", "sepehrkhalse")},
+    {"id": 20, "title": "رادیو سامی لون", "url": "https://radio.nedxco.ir:8443/samilone.mp3", "genre": "رپ فارسی 🎤", "aliases": ("سامی لون", "سمی لون", "سامی لوان", "sami low", "samilone")},
+    {"id": 21, "title": "رادیو کچی بیتز", "url": "https://radio.nedxco.ir:8443/catchybeatz.mp3", "genre": "رپ فارسی 🎤", "aliases": ("کچی بیتز", "کچی", "catchybeatz", "catchy beatz")},
+    {"id": 22, "title": "رادیو حسام تیم", "url": "https://radio.nedxco.ir:8443/hesamtiem.mp3", "genre": "رپ فارسی 🎤", "aliases": ("حسام تیم", "hesam tiem", "hesamtiem")},
+    {"id": 23, "title": "رادیو شایان یو", "url": "https://radio.nedxco.ir:8443/shayanyo.mp3", "genre": "رپ فارسی 🎤", "aliases": ("شایان یو", "shayanyo", "shayan yo")},
+    {"id": 24, "title": "رادیو رضا پیشرو", "url": "https://radio.nedxco.ir:8443/rezapishro.mp3", "genre": "رپ فارسی 🎤", "aliases": ("رضا پیشرو", "پیشرو", "reza pishro", "pishro", "rezapishro")},
+    {"id": 25, "title": "رادیو بیگ شگی", "url": "https://radio.nedxco.ir:8443/bigshaggy.mp3", "genre": "رپ فارسی 🎤", "aliases": ("بیگ شگی", "شگی", "big shaggy", "bigshaggy")},
+    {"id": 26, "title": "رادیو مهیار", "url": "https://radio.nedxco.ir:8443/Mahyar.mp3", "genre": "رپ فارسی 🎤", "aliases": ("مهیار", "mahyar", "radio mahyar")},
+    {"id": 27, "title": "رادیو گاد پوری", "url": "https://radio.nedxco.ir:8443/GodPoori.mp3", "genre": "رپ فارسی 🎤", "aliases": ("گاد پوری", "پوری", "godpoori", "god poori", "poori")},
+    {"id": 28, "title": "رادیو تی ام بکس", "url": "https://radio.nedxco.ir:8443/TmBax.mp3", "genre": "پاپ / هیپ‌هاپ 🎵", "aliases": ("تی ام بکس", "تی‌ام بکس", "tmbax", "tm bax")},
+    {"id": 29, "title": "رادیو هیپاپولوژیست", "url": "https://radio.nedxco.ir:8443/hipapologist.mp3", "genre": "رپ فارسی 🎤", "aliases": ("هیپاپولوژیست", "هیپ هاپولوژیست", "hipapologist", "hiphopologist")},
+    {"id": 30, "title": "رادیو آهنگ‌های قدیمی", "url": "https://radio.nedxco.ir:8443/old.mp3", "genre": "قدیمی / نوستالژی 📻", "aliases": ("آهنگ های قدیمی", "آهنگ‌های قدیمی", "قدیمی", "نوستالژی", "old", "radio old")},
+    {"id": 31, "title": "رادیو رپ", "url": "https://radio.nedxco.ir:8443/Rap.mp3", "genre": "رپ فارسی 🎤", "aliases": ("رپ", "رپ فارسی", "rap", "radio rap")},
+    {"id": 32, "title": "رادیو اصل رپ", "url": "https://radio.nedxco.ir:8443/aslerap.mp3", "genre": "رپ فارسی 🎤", "aliases": ("اصل رپ", "aslerap", "asl rap")},
+    {"id": 33, "title": "رادیو پوریا پوتک", "url": "https://radio.nedxco.ir:8443/Pouria-Putak.mp3", "genre": "رپ فارسی 🎤", "aliases": ("پوریا پوتک", "پوتک", "pouria putak", "putak", "pouriaputak")},
+    {"id": 34, "title": "رادیو امیر تتلو", "url": "https://radio.nedxco.ir:8443/amirtataloo.mp3", "genre": "موزیک فارسی 🎵", "aliases": ("امیر تتلو", "تتلو", "amir tataloo", "tataloo", "amirtataloo")},
+    {"id": 39, "title": "رادیو مافا", "url": "https://radio.nedxco.ir:8443/amirtataloo.mp3", "genre": "موزیک فارسی 🎵", "aliases": ("مافا", "radio mafa", "mafa")},
+    {"id": 35, "title": "رادیو فاما ریمیکس", "url": "https://radio.nedxco.ir:8443/Fama-Remix.mp3", "genre": "ریمیکس 🎧", "aliases": ("فاما ریمیکس", "فاما", "fama remix", "fama")},
+    {"id": 36, "title": "رادیو رپ ریمیکس", "url": "https://radio.nedxco.ir:8443/Rap-Remix.mp3", "genre": "ریمیکس رپ 🎧", "aliases": ("رپ ریمیکس", "ریمیکس رپ", "rap remix")},
+    {"id": 37, "title": "رادیو دپ", "url": "https://radio.nedxco.ir:8443/Dep.mp3", "genre": "دپ / احساسی 🎵", "aliases": ("دپ", "غمگین", "dep", "radio dep")},
+    {"id": 38, "title": "رادیو پاپ", "url": "https://radio.nedxco.ir:8443/pop.mp3", "genre": "پاپ 🎵", "aliases": ("پاپ", "pop", "radio pop")},
 )
 
 _IRANSEDA_DIR_CACHE = {"exp": 0.0, "by_norm": {}, "by_ch": {}}
@@ -2529,10 +2570,42 @@ def get_irib_radio_catalog(custom_stations=None, category="all"):
         })
 
     if category == "all":
+        matched_urls = {r.get("url") for r in results if r.get("url")}
         next_id = len(IRIB_RADIO_CATALOG) + 1
+        for item in NEDXCO_RADIO_CATALOG:
+            norm_title = _norm_fa_radio(item["title"])
+            direct_url = custom_override.get(norm_title) or ""
+            if norm_title in custom_override:
+                matched_custom_norms.add(norm_title)
+            if not direct_url:
+                for al in item.get("aliases", ()):
+                    na = _norm_fa_radio(al)
+                    if na in custom_override:
+                        direct_url = custom_override[na]
+                        matched_custom_norms.add(na)
+                        break
+            final_url = direct_url or item["url"]
+            matched_urls.add(final_url)
+            matched_urls.add(item["url"])
+            results.append({
+                "id": next_id,
+                "title": item["title"],
+                "aliases": item.get("aliases", ()),
+                "url": final_url,
+                "duration": 0,
+                "source": "Radio",
+                "is_radio": True,
+                "is_irib": False,
+                "genre": item.get("genre") or "موزیک فارسی 🎵",
+                "country": "Iran",
+                "bitrate": 256,
+            })
+            next_id += 1
+
         for norm_n, name, url in extra_custom:
-            if norm_n in matched_custom_norms:
+            if norm_n in matched_custom_norms or url in matched_urls:
                 continue
+            matched_urls.add(url)
             results.append({
                 "id": next_id,
                 "title": name,
@@ -3111,6 +3184,24 @@ def get_persian_radio_stations(max_results=10, custom_stations=None):
                 "bitrate": 0,
             })
 
+    for st in NEDXCO_RADIO_CATALOG:
+        if len(results) >= int(max_results):
+            break
+        url = _sanitize_http_url(st.get("url") or "")
+        if url and url not in seen and not is_radio_url_dead(url):
+            seen.add(url)
+            results.append({
+                "id": len(results) + 1,
+                "title": st["title"],
+                "url": url,
+                "duration": 0,
+                "source": "Radio",
+                "is_radio": True,
+                "genre": st.get("genre") or "موزیک فارسی 🎵",
+                "country": "Iran",
+                "bitrate": 256,
+            })
+
     for kwargs in ({"language": "persian"}, {"countrycode": "IR"}, {"tag": "persian"}):
         if len(results) >= int(max_results):
             break
@@ -3301,8 +3392,8 @@ def resolve_radio_stream(url, timeout=6, _depth=0):
 
 
 def _build_radio_ffmpeg_cmd(stream_url, out_target, volume=100, bass=0, treble=0, bitrate=None, duration_sec=None, fmt="mp3", compat=False):
-    """ساخت دستور FFmpeg پایدار برای استریم صوتی و HLS رادیو نما (-vn -sn -dn) با بافر و پروکسی اختیاری."""
-    af = build_ffmpeg_filter(volume=volume, speed=1.0, bass=bass, treble=treble)
+    """ساخت دستور FFmpeg استودیویی و ضد خط‌وخش برای استریم زنده رادیو (هم‌کیفیت با آهنگ و کم‌فشار روی Railway)."""
+    af = build_radio_ffmpeg_filter(volume=volume, bass=bass, treble=treble)
     br = str(bitrate or RADIO_BITRATE)
     is_hls = ".m3u8" in str(stream_url or "").lower()
     radio_proxy = _get_radio_proxy()
@@ -3321,10 +3412,13 @@ def _build_radio_ffmpeg_cmd(stream_url, out_target, volume=100, bass=0, treble=0
         cmd += [
             "-reconnect", "1",
             "-reconnect_streamed", "1",
-            "-reconnect_delay_max", "4",
+            "-reconnect_on_network_error", "1",
+            "-reconnect_on_http_error", "4xx,5xx",
+            "-reconnect_delay_max", "5",
+            "-rw_timeout", "15000000",
             "-fflags", "+discardcorrupt",
             "-probesize", "131072" if is_hls else "65536",
-            "-analyzeduration", "2000000" if is_hls else "1500000",
+            "-analyzeduration", "2000000" if is_hls else "1000000",
             "-thread_queue_size", "1024",
         ]
         if not is_hls:
@@ -3335,8 +3429,8 @@ def _build_radio_ffmpeg_cmd(stream_url, out_target, volume=100, bass=0, treble=0
     cmd += [
         "-vn", "-sn", "-dn", "-af", af,
         "-codec:a", "libmp3lame",
-        "-b:a", br, "-minrate", br, "-maxrate", br, "-bufsize", "256k",
-        "-compression_level", "7",
+        "-b:a", br,
+        "-compression_level", "2",
         "-ar", "48000", "-ac", "2",
         "-write_xing", "0", "-id3v2_version", "0",
     ]
@@ -3349,7 +3443,7 @@ def _build_radio_ffmpeg_cmd(stream_url, out_target, volume=100, bass=0, treble=0
 class RadioRelayStream:
     """رله زنده محلی با بافر حافظه‌ای (Jitter Buffer) و اتصال مجدد خودکار بدون قطع شدن ویس‌چت."""
 
-    def __init__(self, stream_url, volume=100, bass=0, treble=0, bitrate=None, prebuffer_bytes=None, max_buffer_bytes=655360):
+    def __init__(self, stream_url, volume=100, bass=0, treble=0, bitrate=None, prebuffer_bytes=None, max_buffer_bytes=1048576):
         if not shutil.which("ffmpeg"):
             raise RuntimeError("برنامه ffmpeg روی سرور نصب نیست.")
         self.stream_url = str(stream_url)
@@ -3371,7 +3465,7 @@ class RadioRelayStream:
         self._proc = None
         self._thread = threading.Thread(target=self._producer_loop, name="radio_relay", daemon=True)
 
-    def start(self, wait_timeout=10.0):
+    def start(self, wait_timeout=12.0):
         self._thread.start()
         if not self._ready_event.wait(timeout=float(wait_timeout)):
             err = self._fatal_error or "پاسخ صوتی از سرور رادیو در مهلت مجاز دریافت نشد."
@@ -3419,7 +3513,7 @@ class RadioRelayStream:
                     compat=compat,
                 )
                 try:
-                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=16384)
+                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=32768)
                 except Exception as exc:
                     self._fatal_error = f"خطا در اجرای FFmpeg: {exc}"
                     self._ready_event.set()
@@ -3429,7 +3523,7 @@ class RadioRelayStream:
                 got_bytes_this_run = 0
                 try:
                     while not self._stop_event.is_set():
-                        data = proc.stdout.read(8192)
+                        data = proc.stdout.read(16384)
                         if not data:
                             break
                         got_bytes_this_run += len(data)
