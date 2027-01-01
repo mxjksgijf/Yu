@@ -1,6 +1,11 @@
 import asyncio
+import base64
 from collections import deque
+import gc
 import hashlib
+import json
+import shutil
+import signal
 import logging
 import os
 import random
@@ -36,14 +41,17 @@ from audio_engine import (
     resolve_radio_stream,
     start_radio_ffmpeg_relay,
     capture_radio_buffer,
+    RADIO_START_BUFFER_SECONDS,
     RADIO_BUFFER_SECONDS,
+    DOWNLOAD_DIR,
+    cleanup_downloads,
 )
 
 # جلوگیری از چاپ شدن اطلاعات حساس سشن و کلید خصوصی rubpy در لاگ سرور
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("rubpy").setLevel(logging.WARNING)
 logging.getLogger("rubpy.client").setLevel(logging.WARNING)
-print("[Main] Loaded main.py v2.4_parssource_v2", flush=True)
+print("[Main] Loaded main.py v2.6_railway", flush=True)
 
 # الگوهای پیش‌کامپایل‌شده برای پردازش سریع دستورات
 RE_YT_URL = re.compile(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/[^\s]+", re.I)
@@ -335,7 +343,7 @@ def _cleanup_chat_fx_files(chat_guid, keep_file=None):
     prefix = f"fx_{_chat_hash(chat_guid)}_"
     keep_abs = os.path.abspath(keep_file) if keep_file else None
     try:
-        for entry in os.scandir("downloads"):
+        for entry in os.scandir(DOWNLOAD_DIR):
             if entry.is_file() and entry.name.startswith(prefix):
                 if keep_abs and os.path.abspath(entry.path) == keep_abs:
                     continue
@@ -558,7 +566,12 @@ async def _send_audio_background(client, chat_guid, file_path, title):
         print("Send Music Error:", send_err, flush=True)
 
 
-def _cleanup_radio_resources(proc=None, cleanup_paths=None):
+def _cleanup_radio_resources(proc=None, cleanup_paths=None, prefetch_task=None):
+    if prefetch_task and not prefetch_task.done():
+        try:
+            prefetch_task.cancel()
+        except Exception:
+            pass
     if proc is not None:
         try:
             if proc.poll() is None:
@@ -577,10 +590,43 @@ def _cleanup_radio_resources(proc=None, cleanup_paths=None):
                 pass
 
 
-async def _on_track_finished(client, chat_guid, reply, finished_track):
-    """مدیریت خودکار ادامه رادیو بافرشده، تکرار آهنگ، تکرار لیست، شافل و پخش آهنگ بعدی صف."""
+async def _prefetch_next_radio_chunk(chat_guid, stream_url, dest_path, seconds, volume, bass, treble, bitrate):
+    """ضبط پس‌زمینه قطعه بعدی رادیو در حین پخش قطعه فعلی برای جابه‌جایی بدون مکث."""
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                capture_radio_buffer,
+                stream_url,
+                dest_path,
+                seconds,
+                volume,
+                bass,
+                treble,
+                bitrate,
+            ),
+            timeout=float(seconds) + 22.0,
+        )
+        return dest_path if (os.path.exists(dest_path) and os.path.getsize(dest_path) > 1024) else None
+    except asyncio.CancelledError:
+        _cleanup_radio_resources(None, [dest_path])
+        raise
+    except Exception:
+        _cleanup_radio_resources(None, [dest_path])
+        return None
+
+
+async def _on_track_finished(client, chat_guid, reply, finished_track, prefetched_task=None, prefetched_path=None):
+    """مدیریت خودکار ادامه رادیو بافرشده (با استفاده از پیش‌ضبط پس‌زمینه)، تکرار آهنگ، تکرار لیست، شافل و صف."""
     p = get_player(chat_guid)
     if finished_track and finished_track.get("is_radio") and finished_track.get("radio_buffered") and finished_track.get("url"):
+        ready_file = None
+        if prefetched_task is not None:
+            try:
+                ready_file = await asyncio.wait_for(prefetched_task, timeout=12)
+            except Exception:
+                ready_file = None
+        if not ready_file and prefetched_path and os.path.exists(prefetched_path) and os.path.getsize(prefetched_path) > 1024:
+            ready_file = prefetched_path
         await play_radio_stream(
             client,
             chat_guid,
@@ -589,7 +635,9 @@ async def _on_track_finished(client, chat_guid, reply, finished_track):
             finished_track.get("title") or "رادیو زنده",
             genre=finished_track.get("genre") or "",
             country=finished_track.get("country") or "",
+            force_relay=True,
             announce_card=False,
+            prefetched_file=ready_file,
         )
         return
     if p.repeat == "track" and finished_track and finished_track.get("file") and os.path.exists(finished_track["file"]):
@@ -648,16 +696,18 @@ async def live_progress_updater(client, chat_guid, reply, message_id, title, sou
                         pass
                 ACTIVE_TASKS.pop(chat_guid, None)
                 await _close_vc_conn(state.get("player") or p.vc_conn)
-                _cleanup_radio_resources(state.get("radio_proc"), state.get("radio_cleanup"))
+                pf_task = state.get("radio_prefetch_task")
+                pf_path = state.get("radio_prefetch_path")
+                _cleanup_radio_resources(state.get("radio_proc"), state.get("radio_cleanup"), prefetch_task=None)
                 p.vc_conn = None
                 p.current = None
                 p.paused = False
                 p.position = 0.0
-                if finished_track:
+                if finished_track and not finished_track.get("is_radio"):
                     p.history.append(finished_track)
                     if len(p.history) > 50:
                         del p.history[:-50]
-                _track_bg_task(_on_track_finished(client, chat_guid, reply, finished_track))
+                _track_bg_task(_on_track_finished(client, chat_guid, reply, finished_track, prefetched_task=pf_task, prefetched_path=pf_path))
                 break
 
             status_lbl = "توقف موقت ⏸" if p.paused else "در حال پخش ▶️"
@@ -705,7 +755,10 @@ async def stop_playback(chat_guid, record_history=False):
             pass
 
     await _close_vc_conn(state.get("player") or p.vc_conn)
-    _cleanup_radio_resources(state.get("radio_proc"), state.get("radio_cleanup"))
+    extra_clean = list(state.get("radio_cleanup") or [])
+    if state.get("radio_prefetch_path"):
+        extra_clean.append(state["radio_prefetch_path"])
+    _cleanup_radio_resources(state.get("radio_proc"), extra_clean, prefetch_task=state.get("radio_prefetch_task"))
     p.vc_conn = None
     p.current = None
     p.paused = False
@@ -749,7 +802,7 @@ async def restart_with_effects(client, chat_guid, reply, explicit_seek=None):
         if duration > 1:
             seek_sec = min(seek_sec, duration - 1)
 
-        fx_file = os.path.join("downloads", f"fx_{_chat_hash(chat_guid)}_{int(time.time() * 1000)}.mp3")
+        fx_file = os.path.join(DOWNLOAD_DIR, f"fx_{_chat_hash(chat_guid)}_{int(time.time() * 1000)}.mp3")
         try:
             await asyncio.to_thread(
                 apply_audio_effects,
@@ -842,7 +895,7 @@ async def play_track_file(
 
     play_path = str(file_path)
     if _has_active_eq(p):
-        fx_file = os.path.join("downloads", f"fx_{_chat_hash(chat_guid)}_{int(time.time() * 1000)}.mp3")
+        fx_file = os.path.join(DOWNLOAD_DIR, f"fx_{_chat_hash(chat_guid)}_{int(time.time() * 1000)}.mp3")
         try:
             await asyncio.to_thread(
                 apply_audio_effects,
@@ -905,20 +958,30 @@ async def play_radio_stream(
     bitrate=0,
     force_relay=False,
     announce_card=True,
+    prefetched_file=None,
+    silent_errors=False,
 ):
-    """پخش زنده رادیو در ویس‌چت با ۳ لایه هوشمند (استریم مستقیم -> رله FIFO با FFmpeg -> بافر پیوسته زنده)."""
+    """پخش زنده رادیو بدون قفل‌شدن (استریم مستقیم -> بافر دوگانه سریع با پیش‌ضبط پس‌زمینه)."""
     p = get_player(chat_guid)
     prev_msg_id = (ACTIVE_TASKS.get(chat_guid) or {}).get("msg_id") if not announce_card else None
     await stop_playback(chat_guid, record_history=False)
 
-    try:
-        resolved = await asyncio.to_thread(resolve_radio_stream, stream_url)
-    except Exception as err:
-        await reply(f"✕ خطا در اتصال به ایستگاه رادیو:\n{err}")
-        return False
+    final_url = stream_url
+    icy_name = ""
+    if not prefetched_file:
+        try:
+            resolved = await asyncio.wait_for(
+                asyncio.to_thread(resolve_radio_stream, stream_url),
+                timeout=10,
+            )
+            final_url = resolved.get("url") or stream_url
+            icy_name = resolved.get("icy_name") or ""
+        except Exception as err:
+            if not silent_errors:
+                await reply(f"✕ خطا در اتصال به ایستگاه رادیو:\n{err}")
+            return False
 
-    final_url = resolved.get("url") or stream_url
-    display_title = (title or resolved.get("icy_name") or urllib.parse.urlparse(final_url).netloc or "رادیو زنده").strip()
+    display_title = (title or icy_name or urllib.parse.urlparse(final_url).netloc or "رادیو زنده").strip()
     source_lbl = f"Radio ({genre})" if genre else "Radio"
 
     p.position = 0.0
@@ -947,84 +1010,81 @@ async def play_radio_stream(
         or int(p.quality) != 320
     )
     vc_conn = None
-    radio_proc = None
     radio_cleanup = []
+    radio_prefetch_task = None
+    radio_prefetch_path = None
     mode_duration = 0
     last_err = None
 
-    # لایه ۱: استریم مستقیم HTTP/HTTPS (زنده نامحدود با کمترین مصرف CPU)
-    if not force_relay and not eq_active:
+    # لایه ۱: استریم مستقیم HTTP/HTTPS (بدون نیاز به بافر یا فایل موقت)
+    if not force_relay and not eq_active and not prefetched_file:
         try:
             vc_conn = await asyncio.wait_for(
                 client.voice_chat_player(chat_guid, final_url),
-                timeout=20,
+                timeout=12,
             )
         except Exception as err:
             last_err = err
             vc_conn = None
 
-    # لایه ۲: رله زنده FFmpeg از طریق Named Pipe (پشتیبانی از اکولایزر زنده و اتصال مجدد خودکار)
-    if vc_conn is None and hasattr(os, "mkfifo"):
-        os.makedirs("downloads", exist_ok=True)
-        fifo_path = os.path.join("downloads", f"radio_{_chat_hash(chat_guid)}_{int(time.time() * 1000)}.mp3")
-        try:
-            os.mkfifo(fifo_path)
-            radio_cleanup.append(fifo_path)
-            radio_proc = start_radio_ffmpeg_relay(
-                final_url,
-                fifo_path,
-                volume=p.volume,
-                bass=p.bass,
-                treble=p.treble,
-                bitrate=f"{p.quality}k",
-            )
-            vc_conn = await asyncio.wait_for(
-                client.voice_chat_player(chat_guid, Path(fifo_path)),
-                timeout=20,
-            )
-            if radio_proc.poll() is not None:
-                raise RuntimeError("پراسس رله FFmpeg متوقف شد.")
-        except Exception as err:
-            last_err = err
-            await _close_vc_conn(vc_conn)
-            vc_conn = None
-            _cleanup_radio_resources(radio_proc, radio_cleanup)
-            radio_proc = None
-            radio_cleanup = []
-
-    # لایه ۳: بافر پیوسته زنده (سازگار با ویندوز، Pydroid و نسخه‌هایی که فقط فایل عادی می‌پذیرند)
+    # لایه ۲: بافر دوگانه سریع (بدون Named Pipe / بدون امکان Deadlock روی لینوکس و سی‌پنل)
     if vc_conn is None:
-        os.makedirs("downloads", exist_ok=True)
-        buf_path = os.path.join("downloads", f"radiobuf_{_chat_hash(chat_guid)}_{int(time.time() * 1000)}.mp3")
+        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+        buf_path = prefetched_file or os.path.join(DOWNLOAD_DIR, f"radiobuf_{_chat_hash(chat_guid)}_{int(time.time() * 1000)}.mp3")
         try:
-            await asyncio.to_thread(
-                capture_radio_buffer,
-                final_url,
-                buf_path,
-                RADIO_BUFFER_SECONDS,
-                p.volume,
-                p.bass,
-                p.treble,
-                f"{p.quality}k",
-            )
+            if not prefetched_file:
+                if announce_card and not silent_errors:
+                    await reply(f"📻 ایستگاه «{display_title}» متصل شد؛ آماده‌سازی بافر زنده ({RADIO_START_BUFFER_SECONDS} ثانیه) ...")
+                await asyncio.wait_for(
+                    asyncio.to_thread(
+                        capture_radio_buffer,
+                        final_url,
+                        buf_path,
+                        RADIO_START_BUFFER_SECONDS,
+                        p.volume,
+                        p.bass,
+                        p.treble,
+                        f"{p.quality}k",
+                    ),
+                    timeout=float(RADIO_START_BUFFER_SECONDS) + 20.0,
+                )
             vc_conn = await asyncio.wait_for(
                 client.voice_chat_player(chat_guid, Path(buf_path)),
-                timeout=20,
+                timeout=15,
             )
             radio_cleanup.append(buf_path)
             p.current["file"] = buf_path
             p.current["radio_buffered"] = True
-            mode_duration = await asyncio.to_thread(get_audio_duration, buf_path) or RADIO_BUFFER_SECONDS
+            mode_duration = await asyncio.to_thread(get_audio_duration, buf_path) or RADIO_START_BUFFER_SECONDS
             p.current["duration"] = mode_duration
+
+            # شروع ضبط قطعه بعدی در پس‌زمینه تا هنگام پایان قطعه فعلی بدون مکث ادامه یابد
+            next_path = os.path.join(DOWNLOAD_DIR, f"radiobuf_{_chat_hash(chat_guid)}_next_{int(time.time() * 1000)}.mp3")
+            radio_prefetch_path = next_path
+            radio_prefetch_task = _track_bg_task(
+                _prefetch_next_radio_chunk(
+                    chat_guid,
+                    final_url,
+                    next_path,
+                    RADIO_BUFFER_SECONDS,
+                    p.volume,
+                    p.bass,
+                    p.treble,
+                    f"{p.quality}k",
+                )
+            )
         except Exception as err:
             last_err = err
-            _cleanup_radio_resources(None, [buf_path])
+            _cleanup_radio_resources(None, [buf_path], prefetch_task=radio_prefetch_task)
+            radio_prefetch_task = None
+            radio_prefetch_path = None
             vc_conn = None
 
     if vc_conn is None:
         p.current = None
         p.vc_conn = None
-        await reply(f"⚠️ اتصال به ویس‌چت برای پخش رادیو ناموفق بود:\n{last_err}")
+        if not silent_errors:
+            await reply(f"⚠️ اتصال به ویس‌چت برای پخش رادیو ناموفق بود:\n{last_err}")
         return False
 
     p.vc_conn = vc_conn
@@ -1043,8 +1103,10 @@ async def play_radio_stream(
         "start_time": time.time(),
         "last_tick": now_mono,
         "accumulated": 0.0,
-        "radio_proc": radio_proc,
+        "radio_proc": None,
         "radio_cleanup": radio_cleanup,
+        "radio_prefetch_task": radio_prefetch_task,
+        "radio_prefetch_path": radio_prefetch_path,
     }
     if msg_id or mode_duration > 0:
         ACTIVE_TASKS[chat_guid]["progress_task"] = asyncio.create_task(
@@ -1108,7 +1170,7 @@ async def _prepare_replied_track(client, chat_guid, replied_msg, reply):
         raise RuntimeError("پیام ریپلای‌شده دریافت نشد.")
     file_inline = rmsg.get("file_inline")
     if isinstance(file_inline, dict) and file_inline.get("file_id"):
-        dl_dir = Path("downloads")
+        dl_dir = Path(DOWNLOAD_DIR)
         dl_dir.mkdir(exist_ok=True)
         orig_name = _safe_filename(file_inline.get("file_name") or f"reply_{replied_msg}.mp3", fallback=f"reply_{replied_msg}.mp3")
         raw_path = dl_dir / f"raw_{int(time.time() * 1000) % 100000}_{orig_name}"
@@ -1347,16 +1409,27 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                 return
             return await reply("⚠️ شماره ایستگاه معتبر نیست؛ ابتدا «لیست رادیو» را ببینید.")
         await reply(f"📻 در حال جست‌وجو و اتصال به رادیو «{query}» ...")
-        stations = await asyncio.to_thread(search_radio_stations, query, 8, db.get_custom_radios())
+        try:
+            stations = await asyncio.wait_for(
+                asyncio.to_thread(search_radio_stations, query, 8, db.get_custom_radios()),
+                timeout=16,
+            )
+        except Exception as err:
+            return await reply(f"✕ خطا در جست‌وجوی رادیو: {err}")
         if not stations:
             return await reply(f"✕ ایستگاه رادیویی برای «{query}» پیدا نشد.")
         p.last_search[user_guid] = stations
-        first = stations[0]
-        await play_radio_stream(
-            client, chat_guid, reply, first["url"],
-            title=first["title"], genre=first.get("genre") or "",
-            country=first.get("country") or "", bitrate=first.get("bitrate") or 0,
-        )
+        candidates = stations[:3]
+        for idx_c, st in enumerate(candidates):
+            is_last = idx_c == len(candidates) - 1
+            ok = await play_radio_stream(
+                client, chat_guid, reply, st["url"],
+                title=st["title"], genre=st.get("genre") or "",
+                country=st.get("country") or "", bitrate=st.get("bitrate") or 0,
+                silent_errors=(not is_last),
+            )
+            if ok:
+                return
         return
 
     # ---------- جست‌وجو ----------
@@ -2074,25 +2147,131 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         return await reply("✓ ویس مالک خاموش شد.")
 
 
-# ==================== اجرای اصلی و HTTP Polling ====================
+# ==================== مدیریت سشن ماندگار روی Railway و اجرای اصلی ====================
+def resolve_session_name(raw_name=None):
+    """مدیریت هوشمند مسیر سشن روبیکا برای Railway (Volume روی /data + پشتیبانی از Base64 در Variables)."""
+    name = (raw_name or os.getenv("SESSION_NAME", "music_bot")).strip() or "music_bot"
+    session_dir = os.getenv("SESSION_DIR", "").strip()
+    if not session_dir and "/" not in name and "\\" not in name:
+        if os.path.isdir("/data") and os.access("/data", os.W_OK):
+            session_dir = "/data"
+
+    target_base = os.path.join(session_dir, name) if session_dir else name
+    parent = os.path.dirname(os.path.abspath(target_base))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    # ۱) بازیابی خودکار سشن از متغیر محیطی RUBIKA_SESSION_B64 (برای دیپلوی بدون نیاز به لاگین تعاملی)
+    b64_val = (os.getenv("RUBIKA_SESSION_B64") or os.getenv("SESSION_B64") or "").strip()
+    if b64_val:
+        try:
+            raw_bytes = base64.b64decode(b64_val)
+            ext = os.getenv("RUBIKA_SESSION_EXT", "").strip()
+            if not ext:
+                ext = ".rbs" if raw_bytes.startswith(b"SQLite format 3") else ".rp"
+            if not ext.startswith("."):
+                ext = "." + ext
+            sess_file = target_base if target_base.endswith(ext) else (target_base + ext)
+            if not os.path.exists(sess_file) or os.path.getsize(sess_file) == 0:
+                with open(sess_file, "wb") as fp:
+                    fp.write(raw_bytes)
+                print(f"[Session] Restored session from env to {sess_file}", flush=True)
+        except Exception as exc:
+            print(f"[Session] Failed to decode RUBIKA_SESSION_B64: {exc}", flush=True)
+
+    # ۲) انتقال خودکار سشن موجود در پوشه پروژه به /data در اولین اجرا با Volume
+    if session_dir and os.path.abspath(session_dir) != os.path.abspath("."):
+        for ext in (".rbs", ".rp", ".session"):
+            local_cand = os.path.abspath(name + ext)
+            vol_cand = os.path.abspath(target_base + ext)
+            if os.path.isfile(local_cand) and not os.path.exists(vol_cand):
+                try:
+                    shutil.copy2(local_cand, vol_cand)
+                    print(f"[Session] Migrated {local_cand} -> {vol_cand}", flush=True)
+                except OSError as exc:
+                    print(f"[Session] Migration skipped: {exc}", flush=True)
+
+    return target_base
+
+
+def _collect_active_keep_paths():
+    keep = []
+    for p in PLAYERS.values():
+        cur_f = (p.current or {}).get("file")
+        if cur_f:
+            keep.append(cur_f)
+        for q_item in p.queue:
+            if isinstance(q_item, dict) and q_item.get("file"):
+                keep.append(q_item["file"])
+    for st in ACTIVE_TASKS.values():
+        for cpath in (st.get("radio_cleanup") or ()):
+            if cpath:
+                keep.append(cpath)
+        if st.get("radio_prefetch_path"):
+            keep.append(st["radio_prefetch_path"])
+    return keep
+
+
+async def shutdown_all_playbacks():
+    """بستن امن تمام ویس‌چت‌ها، پراسس‌های رادیو و تسک‌های پس‌زمینه هنگام SIGTERM از Railway."""
+    chat_ids = list(set(list(ACTIVE_TASKS.keys()) + list(PLAYERS.keys())))
+    for cg in chat_ids:
+        try:
+            await asyncio.wait_for(stop_playback(cg, record_history=False), timeout=4)
+        except Exception:
+            pass
+    for task in list(BG_TASKS):
+        if not task.done():
+            task.cancel()
+    if BG_TASKS:
+        await asyncio.gather(*list(BG_TASKS), return_exceptions=True)
+    try:
+        db.save()
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     from rubpy import Client
 
-    session_name = os.getenv("SESSION_NAME", "music_bot")
+    session_name = resolve_session_name(os.getenv("SESSION_NAME", "music_bot"))
     TARGET_GROUP_GUID = os.getenv("TARGET_GROUP_GUID", "").strip()
-    POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "1.5") or 1.5)
+    POLL_INTERVAL = max(0.8, float(os.getenv("POLL_INTERVAL", "1.5") or 1.5))
     CHAT_LIST_CACHE_TTL = 45.0
+    MAINTENANCE_INTERVAL = 600.0
+    BOT_START_TS = time.time()
+    HEALTH_STATE = {"poll_ok": True, "last_poll_ts": BOT_START_TS, "errors": 0}
 
-    async def poll_loop(client):
+    async def poll_loop(client, stop_event):
         last_num_ids = {}
         seen_ids = {}
         cached_chats = []
         cached_chats_exp = 0.0
-        print("Bot is running in HTTP Polling mode...", flush=True)
+        next_cleanup = time.monotonic() + MAINTENANCE_INTERVAL
+        consecutive_errors = 0
+        print(f"Bot is running in HTTP Polling mode (session={session_name})...", flush=True)
 
-        while True:
+        while not stop_event.is_set():
             try:
                 now_mono = time.monotonic()
+
+                # پاک‌سازی دوره‌ای فایل‌های موقت و آزادسازی حافظه رم روی Railway
+                if now_mono >= next_cleanup:
+                    next_cleanup = now_mono + MAINTENANCE_INTERVAL
+                    try:
+                        removed = await asyncio.to_thread(
+                            cleanup_downloads,
+                            DOWNLOAD_DIR,
+                            None,
+                            1800,
+                            _collect_active_keep_paths(),
+                        )
+                        if removed:
+                            print(f"[Maintenance] Removed {removed} old files from {DOWNLOAD_DIR}", flush=True)
+                        gc.collect()
+                    except Exception:
+                        pass
+
                 chats = []
                 # اولویت با تارگت ثبت‌شده در دیتابیس (تنظیم تارگت)، سپس متغیر محیطی، سپس کش لیست چت‌ها
                 if db.data.get("target_group"):
@@ -2115,6 +2294,8 @@ if __name__ == "__main__":
                     chats = list(cached_chats)
 
                 for chat_guid in chats:
+                    if stop_event.is_set():
+                        break
                     try:
                         data = to_plain_dict(await client.get_messages(chat_guid, max_id=None, limit=8)) or {}
                         msgs = data.get("messages") or data.get("data", {}).get("messages") or []
@@ -2175,36 +2356,84 @@ if __name__ == "__main__":
                         last_num_ids[chat_guid] = max_num
                     except Exception as chat_err:
                         print(f"[CHAT ERROR] {chat_guid}: {chat_err}", flush=True)
+
+                consecutive_errors = 0
+                HEALTH_STATE["poll_ok"] = True
+                HEALTH_STATE["last_poll_ts"] = time.time()
+                HEALTH_STATE["errors"] = 0
+                sleep_sec = POLL_INTERVAL
             except Exception as e:
-                print(f"[POLL ERROR] {e}", flush=True)
-            await asyncio.sleep(POLL_INTERVAL)
+                consecutive_errors += 1
+                HEALTH_STATE["poll_ok"] = False
+                HEALTH_STATE["errors"] = consecutive_errors
+                sleep_sec = min(15.0, POLL_INTERVAL * (2 ** min(consecutive_errors, 4)))
+                print(f"[POLL ERROR #{consecutive_errors}] {e} (retry in {sleep_sec:.1f}s)", flush=True)
+
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=sleep_sec)
+            except asyncio.TimeoutError:
+                pass
 
     class KeepAliveHandler(BaseHTTPRequestHandler):
+        def _build_body(self):
+            payload = {
+                "status": "ok",
+                "version": "v2.6_railway",
+                "uptime_sec": int(time.time() - BOT_START_TS),
+                "active_playbacks": len(ACTIVE_TASKS),
+                "poll_ok": HEALTH_STATE["poll_ok"],
+            }
+            return json.dumps(payload).encode("utf-8")
+
         def do_GET(self):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", "2")
-            self.end_headers()
-            self.wfile.write(b"OK")
+            if self.path in ("/", "/health", "/healthz", "/ping"):
+                body = self._build_body()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
 
         def do_HEAD(self):
             self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", "2")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def log_message(self, format, *args):
             pass
 
     def start_keep_alive_server():
-        port = int(os.getenv("PORT", 10000))
+        port = int(os.getenv("PORT", 8080))
         server = ThreadingHTTPServer(("0.0.0.0", port), KeepAliveHandler)
-        print(f"Keep-Alive server listening on port {port}...", flush=True)
+        print(f"Healthcheck/Keep-Alive server listening on 0.0.0.0:{port} (/health)...", flush=True)
         server.serve_forever()
 
     async def main():
-        async with Client(name=session_name) as client:
-            await poll_loop(client)
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def _trigger_shutdown(sig_name):
+            if not stop_event.is_set():
+                print(f"[Shutdown] Received {sig_name}; cleaning up active playbacks and DB...", flush=True)
+                stop_event.set()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, _trigger_shutdown, sig.name)
+            except (NotImplementedError, RuntimeError):
+                pass
+
+        try:
+            async with Client(name=session_name) as client:
+                await poll_loop(client, stop_event)
+        finally:
+            await shutdown_all_playbacks()
+            print("[Shutdown] Clean exit complete.", flush=True)
 
     threading.Thread(target=start_keep_alive_server, daemon=True).start()
     asyncio.run(main())
