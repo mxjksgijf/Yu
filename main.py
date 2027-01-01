@@ -26,6 +26,8 @@ from audio_engine import (
     search_8d_music,
     search_parssource_music,
     search_google_web_music,
+    PARSSOURCE_ONLY,
+    test_parssource_api,
     download_audio,
     download_parssource_item,
     download_8d_audio,
@@ -35,10 +37,17 @@ from audio_engine import (
     apply_audio_effects,
     convert_video_to_mp3,
     get_audio_duration,
+    IS_RAILWAY,
+    get_irib_radio_catalog,
+    get_irib_station_by_id,
+    match_irib_stations,
+    resolve_irib_station_urls,
     get_builtin_radio_stations,
     get_persian_radio_stations,
     search_radio_stations,
     resolve_radio_stream,
+    RadioRelayStream,
+    RADIO_BITRATE,
     start_radio_ffmpeg_relay,
     capture_radio_buffer,
     RADIO_START_BUFFER_SECONDS,
@@ -51,7 +60,7 @@ from audio_engine import (
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("rubpy").setLevel(logging.WARNING)
 logging.getLogger("rubpy.client").setLevel(logging.WARNING)
-print("[Main] Loaded main.py v2.7_railway_radio", flush=True)
+print("[Main] Loaded main.py v2.12_studio_railway", flush=True)
 
 # الگوهای پیش‌کامپایل‌شده برای پردازش سریع دستورات
 RE_YT_URL = re.compile(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/[^\s]+", re.I)
@@ -80,7 +89,7 @@ RE_SEARCH_GENERAL = re.compile(
 RE_PAGE_SUFFIX = re.compile(r"(?:\s+صفحه\s+|\s+page\s+)(\d+)\s*$", re.I)
 RE_ADD_QUEUE = re.compile(r"^(?:افزودن\s+به\s+صف|اضافه\s+به\s+صف|بعدش\s+پخش\s+کن)\s+", re.I)
 RE_SEARCH_RADIO = re.compile(r"^(?:سرچ\s+رادیو|رادیو\s+سرچ|جستجو\s+رادیو|جست‌وجو\s+رادیو)\s+", re.I)
-RE_PLAY_RADIO = re.compile(r"^(?:پخش\s+از\s+رادیو|پخش\s+رادیو|رادیو)\s+", re.I)
+RE_PLAY_RADIO = re.compile(r"^(?:(?:پخش\s+از\s+رادیو|پخش\s+رادیو|رادیو)\s+|پخش\s+(?=نمای\s+))", re.I)
 RE_ADD_RADIO = re.compile(r"^(?:افزودن\s+رادیو|اضافه\s+رادیو|ثبت\s+رادیو)\s+", re.I)
 RE_DEL_RADIO = re.compile(r"^(?:حذف\s+رادیو|پاک\s+رادیو)\s+", re.I)
 RE_TREBLE = re.compile(r"^(?:تریبل|تربل|شفافیت|treble)(?:\s|$)", re.I)
@@ -134,6 +143,30 @@ ACTIVE_TASKS = {}
 BG_TASKS = set()
 BOT_SENT_IDS = deque(maxlen=500)
 DOWNLOAD_HARD_TIMEOUT = int(os.getenv("DOWNLOAD_HARD_TIMEOUT", "50") or 50)
+HTTP_SERVER_PORT = int(os.getenv("PORT", 8080) or 8080)
+BOT_START_TS = time.time()
+HEALTH_STATE = {"poll_ok": True, "last_poll_ts": BOT_START_TS, "errors": 0}
+RADIO_RELAYS = {}
+RADIO_RELAYS_LOCK = threading.Lock()
+
+
+def register_radio_relay(relay):
+    token = hashlib.sha1(f"{time.time_ns()}-{random.random()}".encode("utf-8")).hexdigest()[:16]
+    with RADIO_RELAYS_LOCK:
+        RADIO_RELAYS[token] = relay
+    return token
+
+
+def unregister_radio_relay(token):
+    if not token:
+        return
+    with RADIO_RELAYS_LOCK:
+        relay = RADIO_RELAYS.pop(token, None)
+    if relay is not None:
+        try:
+            relay.stop()
+        except Exception:
+            pass
 
 
 def get_player(chat_guid):
@@ -198,6 +231,10 @@ def is_owner(user_guid):
 
 def fa_to_en_digits(text):
     return str(text or "").translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹يك", "0123456789یک"))
+
+
+def en_to_fa_digits(text):
+    return str(text or "").translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
 
 
 def _norm_answer(text):
@@ -498,11 +535,11 @@ HELP_TEXT = f"""🎧 𝗠𝘂𝘀𝗶𝗰 𝗕𝗼𝘁 • راهنمای دست
 ┊ کیفیت + 128 / 192 / 256 / 320
 ┊ ریست صدا
 
-📻 رادیو آنلاین (زنده)
-┊ لیست رادیو | رادیو ایرانی
-┊ سرچ رادیو + نام یا ژانر (پاپ، لوفای، جاز...)
-┊ پخش رادیو + نام / ژانر / لینک (یا ریپلای)
-┊ افزودن رادیو نام | لینک (ادمین)
+📻 رادیو آنلاین (۱۰۴ شبکه صداوسیما + خارجی)
+┊ لیست رادیو (۱۰۴ شبکه) | رادیو استانی | رادیو نما | رادیو خارجی
+┊ سرچ رادیو + نام یا ژانر (جوان، ورزش، لوفای...)
+┊ پخش رادیو + شماره (۱ تا ۱۰۴) / نام / لینک (یا ریپلای)
+┊ افزودن رادیو نام ایستگاه | لینک (ادمین)
 ┊ حذف رادیو + نام یا شماره (ادمین)
 
 🎤 ویس‌چت
@@ -554,19 +591,43 @@ async def _try_vc_method(vc_conn, names):
 
 
 async def _send_audio_background(client, chat_guid, file_path, title):
+    """ارسال غیرمسدودکننده فایل MP3 با نام واقعی آهنگ و تأخیر ۲ ثانیه‌ای برای جلوگیری از لگ شروع ویس‌چت."""
+    upload_path = str(file_path)
+    temp_alias = None
     try:
+        await asyncio.sleep(2.0)
+        if not os.path.isfile(upload_path):
+            return
+        safe_title = _safe_filename(f"{title or 'music'}.mp3", fallback="music.mp3")
+        if not safe_title.lower().endswith(".mp3"):
+            safe_title += ".mp3"
+        cand_alias = os.path.join(DOWNLOAD_DIR, f"send_{int(time.time() * 1000) % 10000}_{safe_title}")
+        try:
+            os.link(upload_path, cand_alias)
+            temp_alias = cand_alias
+            upload_path = cand_alias
+        except OSError:
+            pass
         sent = await asyncio.wait_for(
-            client.send_music(chat_guid, str(file_path), caption=f"🎵 {title}"),
-            timeout=25,
+            client.send_music(chat_guid, upload_path, caption=f"🎵 {title}"),
+            timeout=30,
         )
         _remember_bot_msg(sent)
     except asyncio.TimeoutError:
         print("Send Music Timeout (messenger CDN unreachable from server IP)", flush=True)
     except Exception as send_err:
         print("Send Music Error:", send_err, flush=True)
+    finally:
+        if temp_alias and os.path.exists(temp_alias):
+            try:
+                os.unlink(temp_alias)
+            except OSError:
+                pass
 
 
-def _cleanup_radio_resources(proc=None, cleanup_paths=None, prefetch_task=None):
+def _cleanup_radio_resources(proc=None, cleanup_paths=None, prefetch_task=None, relay_token=None):
+    if relay_token:
+        unregister_radio_relay(relay_token)
     if prefetch_task and not prefetch_task.done():
         try:
             prefetch_task.cancel()
@@ -622,7 +683,7 @@ async def _on_track_finished(client, chat_guid, reply, finished_track, prefetche
         ready_file = None
         if prefetched_task is not None:
             try:
-                ready_file = await asyncio.wait_for(prefetched_task, timeout=12)
+                ready_file = await asyncio.wait_for(prefetched_task, timeout=20)
             except Exception:
                 ready_file = None
         if not ready_file and prefetched_path and os.path.exists(prefetched_path) and os.path.getsize(prefetched_path) > 1024:
@@ -687,38 +748,51 @@ async def live_progress_updater(client, chat_guid, reply, message_id, title, sou
             state["last_tick"] = now_mono
             elapsed = state["accumulated"]
 
+            is_live_radio = bool((finished_track or {}).get("is_radio"))
             if duration and elapsed >= duration:
-                final_text = build_progress_text(title, source, duration, duration, status="پایان پخش ✅", chat_guid=chat_guid)
-                if final_text != last_rendered and message_id:
-                    try:
-                        await client.edit_message(chat_guid, message_id, final_text)
-                    except Exception:
-                        pass
+                if not is_live_radio:
+                    final_text = build_progress_text(title, source, duration, duration, status="پایان پخش ✅", chat_guid=chat_guid)
+                    if final_text != last_rendered and message_id:
+                        try:
+                            await client.edit_message(chat_guid, message_id, final_text)
+                        except Exception:
+                            pass
                 ACTIVE_TASKS.pop(chat_guid, None)
                 await _close_vc_conn(state.get("player") or p.vc_conn)
                 pf_task = state.get("radio_prefetch_task")
                 pf_path = state.get("radio_prefetch_path")
-                _cleanup_radio_resources(state.get("radio_proc"), state.get("radio_cleanup"), prefetch_task=None)
+                _cleanup_radio_resources(
+                    state.get("radio_proc"),
+                    state.get("radio_cleanup"),
+                    prefetch_task=None,
+                    relay_token=state.get("radio_relay_token"),
+                )
                 p.vc_conn = None
                 p.current = None
                 p.paused = False
                 p.position = 0.0
-                if finished_track and not finished_track.get("is_radio"):
+                if finished_track and not is_live_radio:
                     p.history.append(finished_track)
                     if len(p.history) > 50:
                         del p.history[:-50]
                 _track_bg_task(_on_track_finished(client, chat_guid, reply, finished_track, prefetched_task=pf_task, prefetched_path=pf_path))
                 break
 
-            status_lbl = "توقف موقت ⏸" if p.paused else "در حال پخش ▶️"
-            text = build_progress_text(title, source, elapsed, duration, status=status_lbl, chat_guid=chat_guid)
+            status_lbl = "توقف موقت ⏸" if p.paused else ("پخش زنده رادیو 📻" if is_live_radio else "در حال پخش ▶️")
+            shown_dur = 0 if is_live_radio else duration
+            text = build_progress_text(title, source, elapsed, shown_dur, status=status_lbl, chat_guid=chat_guid)
             if text != last_rendered and message_id:
                 try:
                     await client.edit_message(chat_guid, message_id, text)
                     last_rendered = text
                 except Exception:
                     pass
-            await asyncio.sleep(5)
+            base_sleep = 20.0 if (is_live_radio and not duration) else 5.0
+            if duration and not p.paused:
+                remaining_sec = max(0.25, (duration - elapsed) / max(0.5, float(p.speed or 1.0)))
+                await asyncio.sleep(min(base_sleep, remaining_sec))
+            else:
+                await asyncio.sleep(base_sleep)
     except asyncio.CancelledError:
         elapsed = get_current_elapsed(chat_guid)
         stopped_text = build_progress_text(title, source, elapsed, duration, status="متوقف شد ⏹", chat_guid=chat_guid)
@@ -758,7 +832,7 @@ async def stop_playback(chat_guid, record_history=False):
     extra_clean = list(state.get("radio_cleanup") or [])
     if state.get("radio_prefetch_path"):
         extra_clean.append(state["radio_prefetch_path"])
-    _cleanup_radio_resources(state.get("radio_proc"), extra_clean, prefetch_task=state.get("radio_prefetch_task"))
+    _cleanup_radio_resources(state.get("radio_proc"), extra_clean, prefetch_task=state.get("radio_prefetch_task"), relay_token=state.get("radio_relay_token"))
     p.vc_conn = None
     p.current = None
     p.paused = False
@@ -1007,17 +1081,46 @@ async def play_radio_stream(
         int(p.volume) != 100
         or int(p.bass) > 0
         or int(p.treble) > 0
-        or int(p.quality) != 320
     )
+    radio_br = RADIO_BITRATE if int(p.quality) == 320 else f"{min(int(p.quality), 192)}k"
     vc_conn = None
+    radio_relay_token = None
     radio_cleanup = []
     radio_prefetch_task = None
     radio_prefetch_path = None
     mode_duration = 0
     last_err = None
 
-    # لایه ۱: استریم مستقیم HTTP/HTTPS (بدون نیاز به بافر یا فایل موقت)
-    if not force_relay and not eq_active and not prefetched_file:
+    # لایه ۱ (اصلی و بدون قطع‌ووصلی): رله محلی HTTP با بافر حافظه‌ای (Jitter Buffer ~۴ ثانیه) و اتصال مجدد خودکار
+    if not prefetched_file and shutil.which("ffmpeg"):
+        relay = None
+        token = None
+        try:
+            relay = RadioRelayStream(
+                final_url,
+                volume=p.volume,
+                bass=p.bass,
+                treble=p.treble,
+                bitrate=radio_br,
+            )
+            await asyncio.wait_for(asyncio.to_thread(relay.start, 9.0), timeout=11.0)
+            token = register_radio_relay(relay)
+            local_url = f"http://127.0.0.1:{HTTP_SERVER_PORT}/radio/{token}.mp3"
+            vc_conn = await asyncio.wait_for(
+                client.voice_chat_player(chat_guid, local_url),
+                timeout=14,
+            )
+            radio_relay_token = token
+        except Exception as err:
+            last_err = err
+            if token:
+                unregister_radio_relay(token)
+            elif relay is not None:
+                relay.stop()
+            vc_conn = None
+
+    # لایه ۲: استریم مستقیم HTTP/HTTPS (در صورت نبود ffmpeg یا عدم دسترسی به رله محلی)
+    if vc_conn is None and not force_relay and not eq_active and not prefetched_file:
         try:
             vc_conn = await asyncio.wait_for(
                 client.voice_chat_player(chat_guid, final_url),
@@ -1027,7 +1130,7 @@ async def play_radio_stream(
             last_err = err
             vc_conn = None
 
-    # لایه ۲: بافر دوگانه سریع (بدون Named Pipe / بدون امکان Deadlock روی لینوکس و سی‌پنل)
+    # لایه ۳: بافر دوگانه هم‌تراز (فقط اگر نسخه rubpy فقط فایل لوکال بپذیرد)
     if vc_conn is None:
         os.makedirs(DOWNLOAD_DIR, exist_ok=True)
         buf_path = prefetched_file or os.path.join(DOWNLOAD_DIR, f"radiobuf_{_chat_hash(chat_guid)}_{int(time.time() * 1000)}.mp3")
@@ -1044,7 +1147,7 @@ async def play_radio_stream(
                         p.volume,
                         p.bass,
                         p.treble,
-                        f"{p.quality}k",
+                        radio_br,
                     ),
                     timeout=float(RADIO_START_BUFFER_SECONDS) + 20.0,
                 )
@@ -1058,7 +1161,8 @@ async def play_radio_stream(
             mode_duration = await asyncio.to_thread(get_audio_duration, buf_path) or RADIO_START_BUFFER_SECONDS
             p.current["duration"] = mode_duration
 
-            # شروع ضبط قطعه بعدی در پس‌زمینه تا هنگام پایان قطعه فعلی بدون مکث ادامه یابد
+            # مدت قطعه بعدی هم‌تراز و کمی کوتاه‌تر/مساوی با قطعه فعلی تا قبل از اتمام آماده شود
+            next_dur = min(RADIO_BUFFER_SECONDS, max(15, int(mode_duration)))
             next_path = os.path.join(DOWNLOAD_DIR, f"radiobuf_{_chat_hash(chat_guid)}_next_{int(time.time() * 1000)}.mp3")
             radio_prefetch_path = next_path
             radio_prefetch_task = _track_bg_task(
@@ -1066,11 +1170,11 @@ async def play_radio_stream(
                     chat_guid,
                     final_url,
                     next_path,
-                    RADIO_BUFFER_SECONDS,
+                    next_dur,
                     p.volume,
                     p.bass,
                     p.treble,
-                    f"{p.quality}k",
+                    radio_br,
                 )
             )
         except Exception as err:
@@ -1104,6 +1208,7 @@ async def play_radio_stream(
         "last_tick": now_mono,
         "accumulated": 0.0,
         "radio_proc": None,
+        "radio_relay_token": radio_relay_token,
         "radio_cleanup": radio_cleanup,
         "radio_prefetch_task": radio_prefetch_task,
         "radio_prefetch_path": radio_prefetch_path,
@@ -1127,6 +1232,62 @@ def _format_radio_list_lines(header, stations):
         lines.append(f"{st['id']}. {st['title']}{suffix}")
     lines.append(f"{DIV}\n💡 برای پخش زنده، شماره ایستگاه را ارسال کنید.")
     return "\n".join(lines)
+
+
+def _format_irib_list_lines(stations, header="◄ لیست رادیو 〔 📻 〕"):
+    lines = [header, ""]
+    for st in stations:
+        num_fa = en_to_fa_digits(st["id"])
+        lines.append(f"⁍ {num_fa}. {st['title']}")
+    lines.append("\n💡 برای پخش زنده، شماره ایستگاه یا «پخش رادیو + نام/شماره» را ارسال کنید.")
+    return "\n".join(lines)
+
+
+async def play_irib_station(client, chat_guid, reply, station, silent_errors=False):
+    """پخش زنده هر یک از ۱۰۴ شبکه رادیو و رادیو نما با کشف خودکار لینک سالم از ایران‌صدا و Radio-Browser."""
+    title = station.get("title") or "رادیو ایران"
+    genre = station.get("genre") or ("رادیو نما 📺" if station.get("kind") == "nama" else "صداوسیما 🇮🇷")
+    country = station.get("country") or "Iran"
+
+    try:
+        candidate_urls = await asyncio.wait_for(
+            asyncio.to_thread(resolve_irib_station_urls, station, db.get_custom_radios()),
+            timeout=14,
+        )
+    except Exception:
+        candidate_urls = [station["url"]] if station.get("url") else []
+
+    if not candidate_urls:
+        if not silent_errors:
+            hint = "\n💡 در Railway برخی سرورهای صداوسیما روی IP خارج محدودند؛ می‌توانید متغیر RADIO_PROXY تنظیم کنید یا با «افزودن رادیو نام | لینک» لینک مستقیم ثبت کنید." if IS_RAILWAY else ""
+            await reply(f"✕ لینک استریم فعالی برای «{title}» پیدا نشد.{hint}")
+        return False
+
+    urls_to_try = candidate_urls[:6]
+    for idx_u, stream_u in enumerate(urls_to_try):
+        is_last = idx_u == len(urls_to_try) - 1
+        ok = await play_radio_stream(
+            client,
+            chat_guid,
+            reply,
+            stream_u,
+            title=title,
+            genre=genre,
+            country=country,
+            bitrate=station.get("bitrate") or 128,
+            silent_errors=(not is_last) or silent_errors,
+        )
+        if ok:
+            return True
+
+    if not silent_errors and IS_RAILWAY and not (os.getenv("RADIO_PROXY") or os.getenv("IRAN_PROXY") or "").strip():
+        await reply(
+            f"ℹ️ اگر سرورهای صداوسیما روی IP خارج از کشور Railway پاسخ ندهند، "
+            f"می‌توانید متغیر RADIO_PROXY (پروکسی ایران) را در Railway ست کنید "
+            f"یا لینک مستقیم «{title}» را با دستور زیر ذخیره کنید:\n"
+            f"افزودن رادیو {title} | لینک_استریم"
+        )
+    return False
 
 
 def _extract_query_and_page(raw_query):
@@ -1264,6 +1425,25 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         ms = max(1, int((time.time() - start_ts) * 1000))
         return await reply(f"🏓 پینگ سرور: {ms}ms")
 
+    if t == "تست وبسرویس" or t.startswith("تست سرچ"):
+        if not db.is_admin(user_guid):
+            return await reply("⛔️ این دستور فقط برای مالک و ادمین مجاز است.")
+        test_q = t.replace("تست وبسرویس", "").replace("تست سرچ", "").strip() or "محسن چاوشی"
+        await reply(f"🧪 در حال تست اتصال به apis.parssource.ir/smusic برای «{test_q}» ...")
+        res = await asyncio.to_thread(test_parssource_api, test_q)
+        if not res.get("ok"):
+            return await reply(f"✕ خطا در اتصال به وب‌سرویس ({res.get('ms', 0)}ms):\n{res.get('error')}")
+        quals = "/".join(res.get("first_qualities") or []) or "نامشخص"
+        return await reply(
+            f"✅ وب‌سرویس Parssource smusic متصل است!\n{DIV}\n"
+            f"◉ زمان پاسخ: {res['ms']}ms\n"
+            f"◉ تعداد نتایج خوانده‌شده: {res['count']}\n"
+            f"◉ کلیدهای JSON: {', '.join(res.get('raw_keys') or [])}\n"
+            f"◉ نتیجه اول: {res.get('first_title') or 'ندارد'}\n"
+            f"◉ سایت منبع: {res.get('first_site') or 'نامشخص'} | کیفیت: {quals}\n"
+            f"◉ لینک مستقیم MP3: {'دارد ✓' if res.get('first_has_mp3') else 'ندارد ✕'}"
+        )
+
     if t == "وضعیت":
         st = "🟢 روشن" if db.data.get("active", True) else "🔴 خاموش"
         cur = p.current["title"] if p.current else "پخشی فعال نیست"
@@ -1323,19 +1503,26 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         except Exception as e:
             return await reply(f"✕ خطا در افزودن به صف: {e}")
 
-    # ---------- رادیو آنلاین (لیست، جست‌وجو، مدیریت و پخش زنده) ----------
-    if t in ("لیست رادیو", "رادیوها", "رادیو ها", "ایستگاه های رادیو", "ایستگاه‌های رادیو"):
+    # ---------- رادیو آنلاین (لیست ۱۰۴ شبکه صداوسیما + خارجی + سفارشی + پخش زنده) ----------
+    if t in ("لیست رادیو", "رادیوها", "رادیو ها", "ایستگاه های رادیو", "ایستگاه‌های رادیو", "رادیو ایرانی", "رادیو فارسی"):
+        stations = get_irib_radio_catalog(custom_stations=db.get_custom_radios(), category="all")
+        p.last_search[user_guid] = stations
+        return await reply(_format_irib_list_lines(stations, header="◄ لیست رادیو 〔 📻 〕"))
+
+    if t in ("لیست رادیو استانی", "رادیو استانی", "رادیوهای استانی"):
+        stations = get_irib_radio_catalog(custom_stations=db.get_custom_radios(), category="provincial")
+        p.last_search[user_guid] = stations
+        return await reply(_format_irib_list_lines(stations, header="◄ لیست رادیوهای استانی 〔 📻 〕"))
+
+    if t in ("لیست رادیو نما", "رادیو نما", "رادیونما", "لیست نما", "نماها"):
+        stations = get_irib_radio_catalog(custom_stations=db.get_custom_radios(), category="nama")
+        p.last_search[user_guid] = stations
+        return await reply(_format_irib_list_lines(stations, header="◄ لیست رادیو نما 〔 📺 〕"))
+
+    if t in ("لیست رادیو خارجی", "رادیو خارجی", "رادیوهای خارجی"):
         stations = get_builtin_radio_stations(custom_stations=db.get_custom_radios())
         p.last_search[user_guid] = stations
-        return await reply(_format_radio_list_lines("📻 ایستگاه‌های رادیو آنلاین", stations))
-
-    if t in ("رادیو ایرانی", "رادیو فارسی", "رادیو ایران"):
-        await reply("📻 در حال دریافت ایستگاه‌های زنده فارسی و ایرانی ...")
-        stations = await asyncio.to_thread(get_persian_radio_stations, 10, db.get_custom_radios())
-        if not stations:
-            return await reply("✕ ایستگاه فارسی فعالی پیدا نشد؛ می‌توانید با «سرچ رادیو» یا لینک مستقیم پخش کنید.")
-        p.last_search[user_guid] = stations
-        return await reply(_format_radio_list_lines("🇮🇷 ایستگاه‌های رادیو فارسی و ایرانی", stations))
+        return await reply(_format_radio_list_lines("🌍 ایستگاه‌های رادیو خارجی 24/7", stations))
 
     if RE_ADD_RADIO.match(t):
         if not db.is_admin(user_guid):
@@ -1349,7 +1536,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         if not r_name or not r_url or not r_url.startswith(("http://", "https://")):
             return await reply("⚠️ فرمت صحیح:\nافزودن رادیو نام ایستگاه | https://stream-url")
         db.add_custom_radio(r_name, r_url)
-        return await reply(f"✓ ایستگاه رادیویی «{r_name}» ذخیره شد.\n📻 برای مشاهده بنویسید: لیست رادیو")
+        return await reply(f"✓ ایستگاه رادیویی «{r_name}» ذخیره شد.\n📻 برای پخش بنویسید: پخش رادیو {r_name}")
 
     if RE_DEL_RADIO.match(t):
         if not db.is_admin(user_guid):
@@ -1365,9 +1552,9 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
     if RE_SEARCH_RADIO.match(t):
         query = RE_SEARCH_RADIO.sub("", t).strip()
         if not query:
-            return await reply("⚠️ نام ایستگاه یا ژانر را بعد از «سرچ رادیو» بنویسید. نمونه: سرچ رادیو لوفای")
+            return await reply("⚠️ نام ایستگاه یا ژانر را بعد از «سرچ رادیو» بنویسید. نمونه: سرچ رادیو جوان یا سرچ رادیو لوفای")
         await reply(f"📻 در حال جست‌وجوی ایستگاه رادیویی برای «{query}» ...")
-        stations = await asyncio.to_thread(search_radio_stations, query, 8, db.get_custom_radios())
+        stations = await asyncio.to_thread(search_radio_stations, query, 10, db.get_custom_radios())
         if not stations:
             return await reply(f"✕ ایستگاه رادیویی برای «{query}» پیدا نشد.")
         p.last_search[user_guid] = stations
@@ -1386,9 +1573,9 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
     if RE_PLAY_RADIO.match(t):
         query = RE_PLAY_RADIO.sub("", t).strip()
         if not query:
-            stations = get_builtin_radio_stations(custom_stations=db.get_custom_radios())
+            stations = get_irib_radio_catalog(custom_stations=db.get_custom_radios(), category="all")
             p.last_search[user_guid] = stations
-            return await reply(_format_radio_list_lines("📻 ایستگاه‌های رادیو آنلاین", stations))
+            return await reply(_format_irib_list_lines(stations, header="◄ لیست رادیو 〔 📻 〕"))
         url = extract_first_url(query)
         if url:
             custom_title = query.replace(url, "").strip(" -|:") or "رادیو زنده"
@@ -1396,18 +1583,30 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             await play_radio_stream(client, chat_guid, reply, url, title=custom_title)
             return
         if query.isdigit():
-            stations = get_builtin_radio_stations(custom_stations=db.get_custom_radios())
-            idx = int(query) - 1
-            if 0 <= idx < len(stations):
-                st = stations[idx]
-                await reply(f"📻 در حال اتصال به ایستگاه:\n🎙 {st['title']}")
-                await play_radio_stream(
-                    client, chat_guid, reply, st["url"],
-                    title=st["title"], genre=st.get("genre") or "",
-                    country=st.get("country") or "", bitrate=st.get("bitrate") or 0,
-                )
+            st = get_irib_station_by_id(int(query), custom_stations=db.get_custom_radios())
+            if st:
+                await reply(f"📻 در حال اتصال به ایستگاه {en_to_fa_digits(st['id'])}:\n🎙 {st['title']}")
+                if st.get("is_irib"):
+                    await play_irib_station(client, chat_guid, reply, st)
+                else:
+                    await play_radio_stream(
+                        client, chat_guid, reply, st["url"],
+                        title=st["title"], genre=st.get("genre") or "",
+                        country=st.get("country") or "", bitrate=st.get("bitrate") or 0,
+                    )
                 return
-            return await reply("⚠️ شماره ایستگاه معتبر نیست؛ ابتدا «لیست رادیو» را ببینید.")
+            return await reply("⚠️ شماره ایستگاه معتبر نیست؛ عدد بین ۱ تا ۱۰۴ وارد کنید یا «لیست رادیو» را ببینید.")
+        # ابتدا تطبیق فوری با ۱۰۴ شبکه صداوسیما (بدون معطلی برای جست‌وجوی خارجی)
+        irib_matches = match_irib_stations(query, custom_stations=db.get_custom_radios(), max_results=3)
+        if irib_matches:
+            p.last_search[user_guid] = irib_matches
+            chosen = irib_matches[0]
+            await reply(f"📻 در حال اتصال به {chosen['title']} ...")
+            if chosen.get("is_irib"):
+                await play_irib_station(client, chat_guid, reply, chosen)
+            else:
+                await play_radio_stream(client, chat_guid, reply, chosen["url"], title=chosen["title"], genre=chosen.get("genre") or "")
+            return
         await reply(f"📻 در حال جست‌وجو و اتصال به رادیو «{query}» ...")
         try:
             stations = await asyncio.wait_for(
@@ -1422,12 +1621,15 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         candidates = stations[:6]
         for idx_c, st in enumerate(candidates):
             is_last = idx_c == len(candidates) - 1
-            ok = await play_radio_stream(
-                client, chat_guid, reply, st["url"],
-                title=st["title"], genre=st.get("genre") or "",
-                country=st.get("country") or "", bitrate=st.get("bitrate") or 0,
-                silent_errors=(not is_last),
-            )
+            if st.get("is_irib"):
+                ok = await play_irib_station(client, chat_guid, reply, st, silent_errors=(not is_last))
+            else:
+                ok = await play_radio_stream(
+                    client, chat_guid, reply, st["url"],
+                    title=st["title"], genre=st.get("genre") or "",
+                    country=st.get("country") or "", bitrate=st.get("bitrate") or 0,
+                    silent_errors=(not is_last),
+                )
             if ok:
                 return
         return
@@ -1544,12 +1746,12 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             results = await asyncio.to_thread(search_parssource_music, query, 10, page)
         except Exception:
             pass
-        if not results and page == 1:
+        if not results and page == 1 and not PARSSOURCE_ONLY:
             try:
                 results = await asyncio.to_thread(search_gfw_music, query, 8)
             except Exception:
                 pass
-        if not results and page == 1:
+        if not results and page == 1 and not PARSSOURCE_ONLY:
             results = await asyncio.to_thread(google_search_music, query, 8)
         if not results:
             return await reply(f"✕ آهنگی با نام «{query}» پیدا نشد.")
@@ -1559,10 +1761,12 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
 
     # ---------- انتخاب شماره نتیجه ----------
     if t.isdigit() and user_guid in p.last_search:
-        idx = int(t) - 1
+        num_val = int(t)
         results = p.last_search[user_guid]
-        if 0 <= idx < len(results):
-            item = results[idx]
+        item = next((r for r in results if r.get("id") == num_val), None)
+        if item is None and 1 <= num_val <= len(results):
+            item = results[num_val - 1]
+        if item is not None:
             if item.get("is_radio"):
                 await reply(f"📻 در حال اتصال به رادیو زنده:\n🎙 {item['title']}")
             else:
@@ -1570,14 +1774,17 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             try:
                 src_name = item.get("source") or "YouTube"
                 item_url = item.get("url") or ""
-                if item.get("is_radio") and item_url:
-                    await play_radio_stream(
-                        client, chat_guid, reply, item_url,
-                        title=item.get("title") or "رادیو زنده",
-                        genre=item.get("genre") or "",
-                        country=item.get("country") or "",
-                        bitrate=item.get("bitrate") or 0,
-                    )
+                if item.get("is_radio"):
+                    if item.get("is_irib"):
+                        await play_irib_station(client, chat_guid, reply, item)
+                    elif item_url:
+                        await play_radio_stream(
+                            client, chat_guid, reply, item_url,
+                            title=item.get("title") or "رادیو زنده",
+                            genre=item.get("genre") or "",
+                            country=item.get("country") or "",
+                            bitrate=item.get("bitrate") or 0,
+                        )
                     return
                 is_8d_item = bool(item.get("is_8d"))
                 if is_8d_item:
@@ -1595,10 +1802,31 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                         display_title = f"{display_title} (8D)"
                     play_source = "8D Audio"
                 elif src_name == "Parssource smusic":
+                    track = None
+                    last_ps_err = None
                     try:
                         track = await run_download_with_timeout(download_parssource_item, item)
-                    except Exception:
-                        track = await run_download_with_timeout(download_audio, item.get("title") or item_url)
+                    except Exception as ps_err:
+                        last_ps_err = ps_err
+                        print(f"[Parssource Select Primary Failed] {item.get('title')}: {ps_err}", flush=True)
+                        # تلاش خودکار روی سایر سایت‌های منبعِ همین آهنگ در نتایج Parssource
+                        wanted_norm = _norm_answer(item.get("track_title") or item.get("title") or "")
+                        for alt_item in results:
+                            if alt_item is item or alt_item.get("source") != "Parssource smusic":
+                                continue
+                            alt_norm = _norm_answer(alt_item.get("track_title") or alt_item.get("title") or "")
+                            if wanted_norm and alt_norm and (wanted_norm in alt_norm or alt_norm in wanted_norm):
+                                try:
+                                    track = await run_download_with_timeout(download_parssource_item, alt_item, timeout=18)
+                                    break
+                                except Exception as alt_err:
+                                    last_ps_err = alt_err
+                    if track is None:
+                        if PARSSOURCE_ONLY:
+                            raise RuntimeError(f"دانلود از سرور سایت منبع Parssource ناموفق بود: {last_ps_err}")
+                        track = await run_download_with_timeout(
+                            lambda: download_audio(item.get("title") or item_url, skip_parssource=True)
+                        )
                     display_title = item.get("title") or track.get("title") or "Music"
                     play_source = track.get("source") or "Parssource smusic"
                 elif src_name.lower().startswith("google"):
@@ -1745,9 +1973,15 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             return await reply(f"✓ {loaded} آهنگ از لیست {slot} آماده شد (۱ در حال پخش، {loaded - 1} در صف).")
         return
 
-    # ---------- پخش عمومی ----------
+    if t == "پخش تصادفی":
+        p.shuffle = not p.shuffle
+        if p.shuffle:
+            random.shuffle(p.queue)
+        return await reply(f"🔀 پخش تصادفی: {'روشن ✅' if p.shuffle else 'خاموش ❌'}")
+
+    # ---------- پخش عمومی (اولویت اول: Parssource smusic) ----------
     if t.startswith("پخش "):
-        query = t[4:].strip()
+        query = re.sub(r"^(?:آهنگ|اهنگ|موزیک|موسیقی)\s+", "", t[4:].strip(), flags=re.I).strip()
         if not query:
             return await reply("⚠️ نام آهنگ یا لینک را بعد از «پخش» بنویسید.")
         try:
@@ -1862,11 +2096,6 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
     if t == "پاک کردن صف":
         p.queue.clear()
         return await reply("🧹 صف پخش پاک‌سازی شد.")
-    if t == "پخش تصادفی":
-        p.shuffle = not p.shuffle
-        if p.shuffle:
-            random.shuffle(p.queue)
-        return await reply(f"🔀 پخش تصادفی: {'روشن ✅' if p.shuffle else 'خاموش ❌'}")
     if t == "تکرار آهنگ":
         p.repeat = "track"
         return await reply("🔂 تکرار تک‌آهنگ فعال شد.")
@@ -2225,10 +2454,93 @@ async def shutdown_all_playbacks():
             task.cancel()
     if BG_TASKS:
         await asyncio.gather(*list(BG_TASKS), return_exceptions=True)
+    with RADIO_RELAYS_LOCK:
+        tokens = list(RADIO_RELAYS.keys())
+    for tk in tokens:
+        unregister_radio_relay(tk)
     try:
         db.save()
     except Exception:
         pass
+
+
+class KeepAliveHandler(BaseHTTPRequestHandler):
+    def _build_body(self):
+        with RADIO_RELAYS_LOCK:
+            relays_count = len(RADIO_RELAYS)
+        payload = {
+            "status": "ok",
+            "version": "v2.12_studio_railway",
+            "uptime_sec": int(time.time() - BOT_START_TS),
+            "active_playbacks": len(ACTIVE_TASKS),
+            "active_radio_relays": relays_count,
+            "poll_ok": HEALTH_STATE["poll_ok"],
+        }
+        return json.dumps(payload).encode("utf-8")
+
+    def do_GET(self):
+        clean_path = (self.path or "/").split("?", 1)[0]
+        if clean_path.startswith("/radio/"):
+            token = clean_path[len("/radio/"):].removesuffix(".mp3").strip("/")
+            with RADIO_RELAYS_LOCK:
+                relay = RADIO_RELAYS.get(token)
+            if not relay:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Cache-Control", "no-cache, no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for chunk in relay.iter_chunks():
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+
+        if clean_path in ("/", "/health", "/healthz", "/ping"):
+            body = self._build_body()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    def do_HEAD(self):
+        clean_path = (self.path or "/").split("?", 1)[0]
+        if clean_path.startswith("/radio/"):
+            token = clean_path[len("/radio/"):].removesuffix(".mp3").strip("/")
+            with RADIO_RELAYS_LOCK:
+                exists = token in RADIO_RELAYS
+            self.send_response(200 if exists else 404)
+            if exists:
+                self.send_header("Content-Type", "audio/mpeg")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        pass
+
+
+def start_keep_alive_server(port=None):
+    global HTTP_SERVER_PORT
+    bind_port = int(port or HTTP_SERVER_PORT)
+    server = ThreadingHTTPServer(("0.0.0.0", bind_port), KeepAliveHandler)
+    HTTP_SERVER_PORT = server.server_address[1]
+    print(f"Healthcheck & Radio Relay server listening on 0.0.0.0:{HTTP_SERVER_PORT} (/health, /radio)...", flush=True)
+    server.serve_forever()
 
 
 if __name__ == "__main__":
@@ -2239,8 +2551,6 @@ if __name__ == "__main__":
     POLL_INTERVAL = max(0.8, float(os.getenv("POLL_INTERVAL", "1.5") or 1.5))
     CHAT_LIST_CACHE_TTL = 45.0
     MAINTENANCE_INTERVAL = 600.0
-    BOT_START_TS = time.time()
-    HEALTH_STATE = {"poll_ok": True, "last_poll_ts": BOT_START_TS, "errors": 0}
 
     async def poll_loop(client, stop_event):
         last_num_ids = {}
@@ -2374,44 +2684,7 @@ if __name__ == "__main__":
             except asyncio.TimeoutError:
                 pass
 
-    class KeepAliveHandler(BaseHTTPRequestHandler):
-        def _build_body(self):
-            payload = {
-                "status": "ok",
-                "version": "v2.7_railway_radio",
-                "uptime_sec": int(time.time() - BOT_START_TS),
-                "active_playbacks": len(ACTIVE_TASKS),
-                "poll_ok": HEALTH_STATE["poll_ok"],
-            }
-            return json.dumps(payload).encode("utf-8")
 
-        def do_GET(self):
-            if self.path in ("/", "/health", "/healthz", "/ping"):
-                body = self._build_body()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            else:
-                self.send_response(404)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-        def do_HEAD(self):
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-
-        def log_message(self, format, *args):
-            pass
-
-    def start_keep_alive_server():
-        port = int(os.getenv("PORT", 8080))
-        server = ThreadingHTTPServer(("0.0.0.0", port), KeepAliveHandler)
-        print(f"Healthcheck/Keep-Alive server listening on 0.0.0.0:{port} (/health)...", flush=True)
-        server.serve_forever()
 
     async def main():
         stop_event = asyncio.Event()
