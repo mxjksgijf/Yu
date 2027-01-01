@@ -1,2811 +1,3634 @@
-import asyncio
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import base64
 from collections import deque
 import gc
+import gzip
 import hashlib
+import html
 import json
-import shutil
-import subprocess
-import tempfile
-import signal
-import logging
 import os
-import random
 import re
+import shutil
+import ssl
+import subprocess
+import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+import urllib.request
+import yt_dlp
 
-from database import Database
-from audio_engine import (
-    google_search_music,
-    search_youtube_music,
-    search_gfw_music,
-    search_deezer_music,
-    search_itunes_music,
-    search_8d_music,
-    search_parssource_music,
-    search_google_web_music,
-    PARSSOURCE_ONLY,
-    test_parssource_api,
-    download_audio,
-    download_parssource_item,
-    download_8d_audio,
-    download_from_google_result,
-    download_first_from_google_results,
-    download_spotify_audio,
-    apply_audio_effects,
-    convert_video_to_mp3,
-    get_audio_duration,
-    IS_RAILWAY,
-    get_irib_radio_catalog,
-    get_irib_station_by_id,
-    match_irib_stations,
-    resolve_irib_station_urls,
-    test_irib_station_connectivity,
-    get_builtin_radio_stations,
-    get_persian_radio_stations,
-    search_radio_stations,
-    resolve_radio_stream,
-    RadioRelayStream,
-    RADIO_BITRATE,
-    start_radio_ffmpeg_relay,
-    capture_radio_buffer,
-    RADIO_START_BUFFER_SECONDS,
-    RADIO_BUFFER_SECONDS,
-    DOWNLOAD_DIR,
-    cleanup_downloads,
+IS_RAILWAY = bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PROJECT_ID") or os.getenv("RAILWAY_SERVICE_ID"))
+DOWNLOAD_DIR = (
+    os.getenv("DOWNLOAD_DIR", "").strip()
+    or ("/tmp/yyrz_downloads" if IS_RAILWAY else "downloads")
+)
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+print(f"[AudioEngine] Loaded v2.18_radio_hifi (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
+
+DEFAULT_AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "320k").strip() or "320k"
+# پیش‌فرض خاموش تا همه آهنگ‌ها دقیقاً مثل سورس اصلی با 48kHz / 320k و بدون هدر VBR/ID3v2 تمیز شوند
+FAST_MP3_PASSTHROUGH = os.getenv("FAST_MP3_PASSTHROUGH", "0").strip().lower() in ("1", "true", "yes")
+PARSSOURCE_ONLY = os.getenv("PARSSOURCE_ONLY", "0").strip().lower() in ("1", "true", "yes")
+FFMPEG_THREADS = str(max(0, min(8, int(os.getenv("FFMPEG_THREADS", "4") or 4))))
+RADIO_FFMPEG_THREADS = str(max(1, min(4, int(os.getenv("RADIO_FFMPEG_THREADS", "1") or 1))))
+MAX_CACHED_DOWNLOADS = max(2, int(os.getenv("MAX_CACHED_DOWNLOADS", "6" if IS_RAILWAY else "8") or 6))
+_DEFAULT_COOKIES_PATH = "/tmp/yyrz_cookies.txt" if IS_RAILWAY else "cookies.txt"
+COOKIES_FILE = os.getenv("COOKIES_FILE", _DEFAULT_COOKIES_PATH).strip() or _DEFAULT_COOKIES_PATH
+
+UA_DESKTOP = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/133.0.0.0 Safari/537.36"
+)
+UA_MOBILE = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/133.0.0.0 Mobile Safari/537.36"
 )
 
-# جلوگیری از چاپ شدن اطلاعات حساس سشن و کلید خصوصی rubpy در لاگ سرور
-logging.basicConfig(level=logging.INFO)
-logging.getLogger("rubpy").setLevel(logging.WARNING)
-logging.getLogger("rubpy.client").setLevel(logging.WARNING)
-print("[Main] Loaded main.py v2.17_radio_clean", flush=True)
+_RE_YT_ID = re.compile(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})")
+_RE_YT_INITIAL_DATA = re.compile(r"var ytInitialData = (\{.*?\});</script>", re.S)
+_RE_YT_VID_FALLBACK = re.compile(r'"videoId":"([A-Za-z0-9_-]{11})"')
+_RE_HTML_TAGS = re.compile(r"<[^>]+>")
+_RE_MULTI_SPACE = re.compile(r"\s+")
+_RE_DIRECT_AUDIO_EXT = re.compile(r"\.(?:mp3|m4a|ogg|opus|wav|flac|aac)(?:\?|$)", re.I)
 
-# الگوهای پیش‌کامپایل‌شده برای پردازش سریع دستورات
-RE_YT_URL = re.compile(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/[^\s]+", re.I)
-RE_SP_URL = re.compile(r"https?://(?:open\.spotify\.com|spotify\.link)/[^\s]+", re.I)
-RE_FIRST_URL = re.compile(r"https?://[^\s]+", re.I)
-RE_SEARCH_GOOGLE = re.compile(r"^(?:سرچ\s+گوگل|گوگل\s+سرچ|جستجو\s+گوگل|جست‌وجو\s+گوگل)\s+", re.I)
-RE_PLAY_GOOGLE = re.compile(r"^(?:پخش\s+از\s+گوگل|پخش\s+گوگل|گوگل)\s+", re.I)
-RE_SEARCH_8D = re.compile(
-    r"^(?:(?:سرچ|جستجو|جست‌وجو)\s+(?:هشت\s*بعدی|هشت‌بعدی|8\s*بعدی|d8|8d)|(?:هشت\s*بعدی|هشت‌بعدی|d8|8d)\s+(?:سرچ|جستجو|جست‌وجو))\s+",
-    re.I,
-)
-RE_PLAY_8D = re.compile(r"^پخش\s+(?:هشت\s*بعدی|هشت‌بعدی|8\s*بعدی|8d|d8)\s+", re.I)
-RE_PLAY_SPOTIFY = re.compile(
-    r"^(?:پخش\s+از\s+اسپاتیفای|پخش\s+از\s+استیفایی|پخش\s+از\s+استفایی|"
-    r"پخش\s+اسپاتیفای|پخش\s+استیفایی|پخش\s+استفایی|"
-    r"دانلود\s+از\s+اسپاتیفای|دانلود\s+از\s+استیفایی|"
-    r"دانلود\s+اسپاتیفای|دانلود\s+استیفایی|اسپاتیفای|استیفایی|استفایی)\s+",
-    re.I,
-)
-RE_PLAY_YT = re.compile(r"^(?:پخش\s+از\s+یوتیوب|پخش\s+یوتیوب|یوتیوب)\s+", re.I)
-RE_SEARCH_CATALOG = re.compile(r"^(سرچ\s+دیزر|دیزر|سرچ\s+آیتونز|آیتونز)\s+", re.I)
-RE_SEARCH_GENERAL = re.compile(
-    r"^(?:سرچ\s+(?:آهنگ|اهنگ|موزیک|موسیقی)|(?:جستجو|جست‌وجو)\s+(?:آهنگ|اهنگ|موزیک|موسیقی)|سرچ|جستجو|جست‌وجو|خواننده)\s+",
-    re.I,
-)
-RE_PAGE_SUFFIX = re.compile(r"(?:\s+صفحه\s+|\s+page\s+)(\d+)\s*$", re.I)
-RE_ADD_QUEUE = re.compile(r"^(?:افزودن\s+به\s+صف|اضافه\s+به\s+صف|بعدش\s+پخش\s+کن)\s+", re.I)
-RE_SEARCH_RADIO = re.compile(r"^(?:سرچ\s+رادیو|رادیو\s+سرچ|جستجو\s+رادیو|جست‌وجو\s+رادیو)\s+", re.I)
-RE_PLAY_RADIO = re.compile(r"^(?:(?:پخش\s+از\s+رادیو|پخش\s+رادیو|رادیو)\s+|پخش\s+(?=نمای\s+))", re.I)
-RE_ADD_RADIO = re.compile(r"^(?:افزودن\s+رادیو|اضافه\s+رادیو|ثبت\s+رادیو)\s+", re.I)
-RE_DEL_RADIO = re.compile(r"^(?:حذف\s+رادیو|پاک\s+رادیو)\s+", re.I)
-RE_TREBLE = re.compile(r"^(?:تریبل|تربل|شفافیت|treble)(?:\s|$)", re.I)
-RE_DIGITS = re.compile(r"\d+")
-RE_FLOAT = re.compile(r"\d+(?:\.\d+)?")
-RE_SAFE_NAME = re.compile(r"[^A-Za-z0-9._\-\u0600-\u06FF]+")
+_CACHE_LOCK = threading.Lock()
+_STATE_LOCK = threading.Lock()
+_HARD_TIMEOUT_POOL = ThreadPoolExecutor(max_workers=max(2, min(8, int(os.getenv("DOWNLOAD_WORKERS", "4") or 4))), thread_name_prefix="audio_dl")
 
-DIV = "━━━━━━━━━━━━━━"
-db = Database()
+_YT_SEARCH_CACHE = {}
+_GOOGLE_SEARCH_CACHE = {}
+_YT_TITLE_CACHE = {}
+_RADIO_SEARCH_CACHE = {}
+_RADIO_DEAD_URL_COOLDOWN = {}
+_PARSSOURCE_SEARCH_CACHE = {}
+_YTDLP_STRATEGY_COOLDOWN = {}
+_YT_LAYER_COOLDOWN = {}
+_LAST_WORKING_YTDLP_STRATEGY = None
+_LAST_WORKING_YT_LAYER = None
+_POT_CHECK_CACHE = {"url": "", "ok": False, "exp": 0.0}
 
-GAME_SONGS = [
-    {"answer": "محسن چاوشی", "hint": "خواننده مشهور پاپ/راک ایرانی؛ خالق شهرزاد (شروع با م)"},
-    {"answer": "شادمهر عقیلی", "hint": "نابغه پاپ و نوازنده ویولن و گیتار (شروع با ش)"},
-    {"answer": "همایون شجریان", "hint": "خواننده سنتی و تلفیقی؛ اثر «چرا رفتی» (شروع با ه)"},
-    {"answer": "حامیم", "hint": "خواننده پاپ نسل جدید با آهنگ «سفید» (شروع با ح)"},
-    {"answer": "آرون افشار", "hint": "خواننده «جانم باش» و «طبیب ماهر» (شروع با آ)"},
-    {"answer": "سیروان خسروی", "hint": "خواننده و تنظیم‌کننده الکترونیک پاپ؛ «دوست دارم زندگی رو» (شروع با س)"},
-    {"answer": "بهنام بانی", "hint": "خواننده «عاشقم کرده» و «قرص قمر» (شروع با ب)"},
-    {"answer": "رضا بهرام", "hint": "خواننده «از عشق بگو» و «دیوانه» (شروع با ر)"},
-    {"answer": "علیرضا طلیسچی", "hint": "خواننده «آخرش قشنگه» و «پاقدم» (شروع با ع)"},
-    {"answer": "معین", "hint": "خواننده کلاسیک پاپ ایرانی؛ «اصفهان» و «طلوع» (شروع با م)"},
-    {"answer": "سیاوش قمیشی", "hint": "آهنگساز و خواننده سبک خاص ترنس و پاپ؛ «بارون» (شروع با س)"},
-    {"answer": "محسن یگانه", "hint": "خواننده «بهت قول میدم» و «رگ خواب» (شروع با م)"},
-]
+_CACHE_MAX_SIZE = 128
+_CACHE_TTL_SEC = 600
 
 
-class PlayerState:
-    def __init__(self):
-        self.queue = []
-        self.history = []
-        self.current = None
-        self.paused = False
-        self.repeat = "off"  # off | track | list
-        self.shuffle = False
-        self.volume = 100
-        self.speed = 1.0
-        self.bass = 0
-        self.treble = 0
-        self.quality = 320
-        self.position = 0.0
-        self.voice_chat_id = None
-        self.vc_conn = None
-        self.last_search = {}
-        self.last_search_meta = {}
-        self.game = {"active": False, "rounds_left": 0, "round_num": 0, "total_rounds": 0, "answer": None, "hint": None, "used": []}
+# ==================== ابزارهای پایه و FFmpeg ====================
+def _stable_id(value, length=12):
+    """تولید شناسه پایدار SHA-1 که بین ریستارت‌های پایتون تغییر نمی‌کند."""
+    raw = str(value or "").encode("utf-8", errors="ignore")
+    return hashlib.sha1(raw).hexdigest()[:length]
 
 
-PLAYERS = {}
-FX_LOCKS = {}
-ACTIVE_TASKS = {}
-BG_TASKS = set()
-BOT_SENT_IDS = deque(maxlen=500)
-DOWNLOAD_HARD_TIMEOUT = int(os.getenv("DOWNLOAD_HARD_TIMEOUT", "50") or 50)
-HTTP_SERVER_PORT = int(os.getenv("PORT", 8080) or 8080)
-BOT_START_TS = time.time()
-HEALTH_STATE = {"poll_ok": True, "last_poll_ts": BOT_START_TS, "errors": 0}
-RADIO_RELAYS = {}
-RADIO_RELAYS_LOCK = threading.Lock()
+def _cache_get(cache_dict, key):
+    now = time.time()
+    with _CACHE_LOCK:
+        entry = cache_dict.get(key)
+        if entry and entry[0] > now:
+            return entry[1]
+        if entry:
+            cache_dict.pop(key, None)
+    return None
 
 
-def register_radio_relay(relay):
-    token = hashlib.sha1(f"{time.time_ns()}-{random.random()}".encode("utf-8")).hexdigest()[:16]
-    with RADIO_RELAYS_LOCK:
-        RADIO_RELAYS[token] = relay
-    return token
+def _cache_set(cache_dict, key, value, ttl=_CACHE_TTL_SEC):
+    now = time.time()
+    with _CACHE_LOCK:
+        if len(cache_dict) >= _CACHE_MAX_SIZE:
+            expired = [k for k, v in cache_dict.items() if v[0] <= now]
+            for k in expired:
+                cache_dict.pop(k, None)
+            if len(cache_dict) >= _CACHE_MAX_SIZE:
+                oldest = sorted(cache_dict.items(), key=lambda kv: kv[1][0])[: max(1, _CACHE_MAX_SIZE // 4)]
+                for k, _ in oldest:
+                    cache_dict.pop(k, None)
+        cache_dict[key] = (now + ttl, value)
 
 
-def unregister_radio_relay(token):
-    if not token:
-        return
-    with RADIO_RELAYS_LOCK:
-        relay = RADIO_RELAYS.pop(token, None)
-    if relay is not None:
-        try:
-            relay.stop()
-        except Exception:
-            pass
-
-
-def get_player(chat_guid):
-    key = str(chat_guid or "__default__")
-    p = PLAYERS.get(key)
-    if p is None:
-        p = PlayerState()
-        PLAYERS[key] = p
-    return p
-
-
-def get_fx_lock(chat_guid):
-    key = str(chat_guid or "__default__")
-    lock = FX_LOCKS.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        FX_LOCKS[key] = lock
-    return lock
-
-
-def _chat_hash(chat_guid):
-    return hashlib.sha1(str(chat_guid or "default").encode("utf-8", errors="ignore")).hexdigest()[:10]
-
-
-def _track_bg_task(coro):
-    task = asyncio.create_task(coro)
-    BG_TASKS.add(task)
-    task.add_done_callback(BG_TASKS.discard)
-    return task
-
-
-def _remember_bot_msg(sent):
-    if not sent:
-        return None
-    mid = None
-    if isinstance(sent, dict):
-        mid = sent.get("message_id") or (sent.get("message_update") or {}).get("message_id")
-    else:
-        mid = getattr(sent, "message_id", None)
-        if not mid:
-            d = to_plain_dict(sent) or {}
-            mid = d.get("message_id") or (d.get("message_update") or {}).get("message_id")
-    if mid:
-        BOT_SENT_IDS.append(str(mid))
-    return mid
-
-
-# ==================== ابزارهای کمکی ====================
-def is_creator(user_guid):
+def get_audio_duration(file_path):
+    """استخراج دقیق مدت‌زمان فایل صوتی با ffprobe."""
+    if not file_path or not os.path.exists(file_path):
+        return 0
     try:
-        return db.is_creator(user_guid)
-    except Exception:
-        return False
-
-
-def is_owner(user_guid):
-    try:
-        return db.is_owner(user_guid)
-    except Exception:
-        return False
-
-
-def fa_to_en_digits(text):
-    return str(text or "").translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹يك", "0123456789یک"))
-
-
-def en_to_fa_digits(text):
-    return str(text or "").translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
-
-
-def _norm_answer(text):
-    return re.sub(r"\s+", " ", fa_to_en_digits(text).strip().lower()).replace("آ", "ا")
-
-
-def format_time(seconds):
-    m, s = divmod(max(0, int(seconds or 0)), 60)
-    return f"{m:02d}:{s:02d}"
-
-
-def is_youtube_url(text):
-    return bool(RE_YT_URL.search(text or ""))
-
-
-def is_spotify_url(text):
-    return bool(RE_SP_URL.search(text or ""))
-
-
-def extract_first_url(text):
-    m = RE_FIRST_URL.search(text or "")
-    if not m:
-        return None
-    raw = m.group(0).strip()
-    return re.sub(r"^https?://", lambda x: x.group(0).lower(), raw, flags=re.I)
-
-
-def _safe_filename(name, fallback="audio.mp3"):
-    raw = Path(str(name or "").replace("\\", "/")).name
-    cleaned = RE_SAFE_NAME.sub("_", raw).strip("._ ")
-    return cleaned[:100] if cleaned else fallback
-
-
-def _clean_display_filename(title, fallback="Music"):
-    """ساخت نام تمیز و خوانا برای فایل ارسالی در چت (بدون پیشوند سیستمی و با حفظ فاصله‌ها)."""
-    raw = str(title or "").replace("\\", " ").replace("/", " ")
-    raw = re.sub(r'[<>:"|?*\x00-\x1f]+', " ", raw)
-    raw = re.sub(r"\s+", " ", raw).strip(" ._")
-    if raw.lower().endswith(".mp3"):
-        raw = raw[:-4].strip(" ._")
-    return (raw[:90] if raw else fallback) + ".mp3"
-
-
-def _split_artist_title(full_title):
-    """جداسازی خواننده و عنوان آهنگ برای ثبت در تگ ID3 فایل ارسالی (حذف «هنرمند ناشناس»)."""
-    clean = re.sub(r"\s+", " ", str(full_title or "").strip())
-    default_artist = os.getenv("CHANNEL_ID", "").strip() or os.getenv("CREATOR_NAME", "").strip() or "Music Bot"
-    for sep in (" - ", " – ", " — ", " | "):
-        if sep in clean:
-            left, right = [x.strip() for x in clean.split(sep, 1)]
-            if left and right:
-                return left[:80], right[:120]
-    return default_artist[:80], (clean[:120] or "Music")
-
-
-def _tag_mp3_copy_fast(src_path, dst_path, title):
-    """ثبت سریع تگ ID3 (عنوان و خواننده) با Stream Copy بدون Re-encode (زیر ۵۰ میلی‌ثانیه)."""
-    artist_tag, title_tag = _split_artist_title(title)
-    if shutil.which("ffmpeg"):
         cmd = [
-            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-i", str(src_path),
-            "-map", "0:a:0", "-c:a", "copy",
-            "-id3v2_version", "3",
-            "-metadata", f"title={title_tag}",
-            "-metadata", f"artist={artist_tag}",
-            str(dst_path),
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(file_path),
         ]
-        try:
-            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
-            if proc.returncode == 0 and os.path.isfile(dst_path) and os.path.getsize(dst_path) > 1024:
-                return dst_path
-        except Exception:
-            pass
-    try:
-        os.link(src_path, dst_path)
-    except OSError:
-        shutil.copy2(src_path, dst_path)
-    return dst_path
-
-
-def to_plain_dict(obj):
-    if isinstance(obj, dict):
-        return obj
-    if hasattr(obj, "to_dict"):
-        td = getattr(obj, "to_dict")
-        return td() if callable(td) else td
-    if hasattr(obj, "original_update") and isinstance(obj.original_update, dict):
-        return obj.original_update
-    return None
-
-
-def find_key_recursive(data, target_keys):
-    if isinstance(data, dict):
-        for k in target_keys:
-            val = data.get(k)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-        for v in data.values():
-            found = find_key_recursive(v, target_keys)
-            if found:
-                return found
-    elif isinstance(data, list):
-        for item in data:
-            found = find_key_recursive(item, target_keys)
-            if found:
-                return found
-    return None
-
-
-def extract_voice_chat_id(res):
-    if not res:
-        return None
-    target_keys = ("group_voice_chat_id", "voice_chat_id")
-    data = to_plain_dict(res)
-    if isinstance(data, dict):
-        found = find_key_recursive(data, target_keys)
-        if found:
-            return found
-    for attr in target_keys:
-        val = getattr(res, attr, None)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return None
-
-
-async def run_download_with_timeout(fn, *args, timeout=None):
-    """اجرای دانلود در ترد جداگانه با سقف انتظار قطعی."""
-    task = asyncio.create_task(asyncio.to_thread(fn, *args))
-    limit = float(timeout or DOWNLOAD_HARD_TIMEOUT)
-    try:
-        return await asyncio.wait_for(task, timeout=limit)
-    except asyncio.TimeoutError as exc:
-        task.cancel()
-        raise TimeoutError(f"مهلت دانلود ({limit:g} ثانیه) تمام شد.") from exc
-
-
-async def fetch_replied_message(client, chat_guid, replied_msg_id):
-    if not client or not chat_guid or not replied_msg_id:
-        return None
-    try:
-        res = await client.get_messages_by_id(chat_guid, [str(replied_msg_id)])
-        d = to_plain_dict(res) or {}
-        msgs = d.get("messages") or d.get("data", {}).get("messages") or []
-        if msgs and isinstance(msgs[0], dict):
-            return msgs[0]
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=8)
+        val = out.decode("utf-8", errors="ignore").strip()
+        return max(0, int(round(float(val)))) if val else 0
     except Exception:
-        pass
+        return 0
+
+
+def cleanup_downloads(folder=None, max_files=None, max_age_seconds=3600, keep_paths=None):
+    """پاک‌سازی سریع فایل‌های قدیمی پوشه downloads با os.scandir (بدون حذف فایل‌های فعال)."""
+    folder = folder or DOWNLOAD_DIR
+    if not os.path.isdir(folder):
+        return 0
+    if max_files is None:
+        max_files = MAX_CACHED_DOWNLOADS
+    keep = {os.path.abspath(p) for p in (keep_paths or []) if p}
+    now = time.time()
+    files, removed = [], 0
     try:
-        res = await client.get_messages(chat_guid, max_id=None, limit=30)
-        data = to_plain_dict(res) or {}
-        msgs = data.get("messages") or data.get("data", {}).get("messages") or []
-        for m in msgs:
-            if isinstance(m, dict) and str(m.get("message_id")) == str(replied_msg_id):
-                return m
-    except Exception:
-        pass
-    return None
-
-
-async def get_replied_user_guid(client, chat_guid, replied_msg):
-    rmsg = await fetch_replied_message(client, chat_guid, replied_msg)
-    return (rmsg.get("author_object_guid") or rmsg.get("author_guid")) if rmsg else None
-
-
-def get_current_elapsed(chat_guid):
-    """محاسبه دقیق موقعیت فعلی آهنگ با درنظرگرفتن مکث و سرعت پخش."""
-    p = get_player(chat_guid)
-    state = ACTIVE_TASKS.get(chat_guid)
-    if not state:
-        return float(p.position or 0.0)
-    elapsed = float(state.get("accumulated", p.position or 0.0))
-    if not p.paused:
-        last_tick = state.get("last_tick")
-        if last_tick is not None:
-            elapsed += max(0.0, time.monotonic() - last_tick) * float(p.speed or 1.0)
-    dur = float((p.current or {}).get("duration") or 0)
-    if dur > 0:
-        elapsed = min(elapsed, dur)
-    return max(0.0, elapsed)
-
-
-def _has_active_eq(p):
-    return (
-        int(p.volume) != 100
-        or abs(float(p.speed) - 1.0) > 1e-3
-        or int(p.bass) > 0
-        or int(p.treble) > 0
-        or int(p.quality) != 320
-    )
-
-
-def _cleanup_chat_fx_files(chat_guid, keep_file=None):
-    prefix = f"fx_{_chat_hash(chat_guid)}_"
-    keep_abs = os.path.abspath(keep_file) if keep_file else None
-    try:
-        for entry in os.scandir(DOWNLOAD_DIR):
-            if entry.is_file() and entry.name.startswith(prefix):
-                if keep_abs and os.path.abspath(entry.path) == keep_abs:
+        with os.scandir(folder) as it:
+            for entry in it:
+                if not entry.is_file():
+                    continue
+                abs_path = os.path.abspath(entry.path)
+                if abs_path in keep or entry.name.endswith((".part", ".tmp")):
                     continue
                 try:
-                    os.remove(entry.path)
+                    mtime = entry.stat().st_mtime
                 except OSError:
-                    pass
+                    continue
+                if max_age_seconds and (now - mtime) > max_age_seconds:
+                    try:
+                        os.remove(abs_path)
+                        removed += 1
+                    except OSError:
+                        pass
+                else:
+                    files.append((mtime, abs_path))
+    except OSError:
+        return removed
+
+    if max_files is not None and len(files) > max_files:
+        files.sort(key=lambda x: x[0])
+        for _, path in files[: len(files) - max_files]:
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                pass
+    if removed:
+        gc.collect()
+    return removed
+
+
+def _safe_remove(path, keep_path=None):
+    if not path or not os.path.exists(path):
+        return
+    if keep_path and os.path.abspath(path) == os.path.abspath(keep_path):
+        return
+    try:
+        os.remove(path)
     except OSError:
         pass
 
 
-# ==================== رابط کاربری (فریم‌ها، تقویم و راهنما) ====================
-def _make_bar(value, max_val=100, length=6, fill="▰", empty="▱"):
-    pct = max(0, min(100, int((value / max_val) * 100))) if max_val > 0 else 0
-    filled = max(0, min(length, int(round((pct / 100) * length))))
-    return fill * filled + empty * (length - filled), pct
-
-
-def _make_timeline(elapsed, duration, length=10):
-    if not duration or duration <= 0:
-        return "━━●───────", 0
-    ratio = max(0.0, min(1.0, elapsed / duration))
-    pct = int(round(ratio * 100))
-    pos = min(length - 1, int(round(ratio * (length - 1))))
-    return ("━" * pos) + "●" + ("─" * (length - 1 - pos)), pct
-
-
-def build_progress_text(title, source, elapsed, duration, status="در حال پخش ▶️", chat_guid=None):
-    p = get_player(chat_guid)
-    prog_bar, pct = _make_timeline(elapsed, duration, length=10)
-    vol_val = int(p.volume)
-    vol_bar, _ = _make_bar(min(vol_val, 100))
-    bass_bar, bass_pct = _make_bar(p.bass)
-    treble_bar, treble_pct = _make_bar(p.treble)
-
-    repeat_fa = {"off": "خاموش", "track": "تک‌آهنگ", "list": "لیست"}.get(p.repeat, "خاموش")
-    queue_len = len(p.queue)
-    speed = p.speed
-    quality = p.quality
-    is_radio = bool((p.current or {}).get("is_radio")) or "radio" in str(source).lower() or "رادیو" in str(source)
-    is_8d = "8d" in str(source).lower() or "(8d)" in str(title).lower()
-    badge = "Live Radio 📻" if is_radio else ("8D Surround 🎧" if is_8d else "Hi-Fi Stereo 🎵")
-    channel = os.getenv("CHANNEL_ID", "").strip()
-    ch_line = f"\n📢 کانال رسمی: {channel}" if channel else ""
-    dur_label = format_time(duration) if duration and duration > 0 else "LIVE"
-    timeline_line = (
-        f"⏱ {format_time(elapsed)} • پخش زنده"
-        if (is_radio and not duration)
-        else f"{format_time(elapsed)} {prog_bar} {dur_label} ({pct}%)"
-    )
-
-    return (
-        f"🎧 𝗡𝗼𝘄 𝗣𝗹𝗮𝘆𝗶𝗻𝗴\n"
-        f"{DIV}\n"
-        f"🎼 {title}\n"
-        f"◉ وضعیت: {status}\n"
-        f"◉ منبع: {source} • {badge}\n"
-        f"◉ خروجی: {quality}k • 48kHz • {speed}x\n"
-        f"◉ صف: {queue_len} آهنگ | تکرار: {repeat_fa}\n"
-        f"{DIV}\n"
-        f"🔊 ولوم: {vol_bar} {vol_val}%\n"
-        f"🥁 بیس: {bass_bar} {bass_pct}%\n"
-        f"✨ تریبل: {treble_bar} {treble_pct}%\n"
-        f"{DIV}\n"
-        f"{timeline_line}\n"
-        f"⇄   ◃◃   ||   ▹▹   ↻"
-        f"{ch_line}"
-    )
-
-
-def gregorian_to_jalali(gy, gm, gd):
-    g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
-    gy2 = gy + 1 if gm > 2 else gy
-    days = 355666 + (365 * gy) + ((gy2 + 3) // 4) - ((gy2 + 99) // 100) + ((gy2 + 399) // 400) + gd + g_d_m[gm - 1]
-    jy = -1595 + (33 * (days // 12053))
-    days %= 12053
-    jy += 4 * (days // 1461)
-    days %= 1461
-    if days > 365:
-        jy += (days - 1) // 365
-        days = (days - 1) % 365
-    if days < 186:
-        jm, jd = 1 + (days // 31), 1 + (days % 31)
-    else:
-        jm, jd = 7 + ((days - 186) // 30), 1 + ((days - 186) % 30)
-    return jy, jm, jd
-
-
-def to_jalali_str(ts):
-    if not ts:
-        return "ثبت نشده"
-    lt = time.localtime(ts)
-    jy, jm, jd = gregorian_to_jalali(lt.tm_year, lt.tm_mon, lt.tm_mday)
-    return f"{jy:04d}/{jm:02d}/{jd:02d}"
-
-
-def build_subscription_text(chat_guid):
-    info = db.get_group_charge_info(chat_guid) if chat_guid else {"exp": 0, "remaining_sec": 0, "installed_at": None, "last_charge_at": None}
-    rem_sec = info["remaining_sec"]
-    rem_days = int(rem_sec // 86400)
-    rem_str = "کمتر از ۱ روز" if (rem_sec > 0 and rem_days == 0) else f"{rem_days} روز"
-    status_str = "🔴 منقضی شده" if rem_sec <= 0 else "🟠 نزدیک به انقضا" if rem_sec <= 3 * 86400 else "🟢 فعال"
-
-    creator_name = os.getenv("CREATOR_NAME", "مهدی").strip()
-    renew_id = os.getenv("RENEW_ID", "ثبت نشده").strip()
-    channel_id = os.getenv("CHANNEL_ID", "ثبت نشده").strip()
-
-    return (
-        f"💳 𝗦𝘂𝗯𝘀𝗰𝗿𝗶𝗽𝘁𝗶𝗼𝗻\n"
-        f"{DIV}\n"
-        f"◉ وضعیت: {status_str}\n"
-        f"◉ اعتبار: {rem_str}\n"
-        f"◉ انقضا: {to_jalali_str(info['exp'])}\n"
-        f"{DIV}\n"
-        f"◉ تاریخ نصب: {to_jalali_str(info['installed_at'])}\n"
-        f"◉ آخرین شارژ: {to_jalali_str(info['last_charge_at'])}\n"
-        f"◉ سازنده: {creator_name}\n"
-        f"◉ تمدید: {renew_id}\n"
-        f"◉ کانال: {channel_id}\n"
-        f"{DIV}\n"
-        f"🆔 گوید گروه:\n{chat_guid or 'نامشخص'}"
-    )
-
-
-HELP_TEXT = f"""🎧 𝗠𝘂𝘀𝗶𝗰 𝗕𝗼𝘁 • راهنمای دستورات
-{DIV}
-🎵 جست‌وجو و پخش
-┊ پخش + نام یا لینک
-┊ افزودن به صف + نام یا لینک (یا ریپلای)
-┊ پخش یوتیوب + نام / لینک
-┊ پخش اسپاتیفای + نام / لینک
-┊ پخش گوگل + نام / لینک
-┊ پخش 8D / پخش هشت بعدی + نام آهنگ
-┊ پخش (ریپلای روی فایل یا لینک)
-┊ سرچ / سرچ آهنگ + نام آهنگ (صفحه N)
-┊ سرچ هشت بعدی / سرچ 8D + نام آهنگ
-┊ صفحه بعد / صفحه قبل (صفحه‌بندی سرچ)
-┊ سرچ یوتیوب + نام آهنگ
-┊ سرچ گوگل + نام آهنگ
-┊ سرچ دیزر / آیتونز + نام
-┊ موزیک رندوم | ارسال عدد نتیجه
-┊ فایل آهنگ روشن / خاموش
-
-⏯ کنترل پخش
-┊ مکث | ادامه | توقف
-┊ بعدی | قبلی | از اول
-┊ جلو / عقب + ثانیه
-┊ صف پخش | تاریخچه پخش
-┊ حذف از صف + شماره | پاک کردن صف
-┊ پخش تصادفی
-┊ تکرار آهنگ | تکرار لیست | لغو تکرار
-
-🎚 اکولایزر و صدا
-┊ ولوم + عدد (1 تا 200)
-┊ سرعت + عدد (0.5 تا 5)
-┊ بیس / تریبل + عدد (0 تا 100)
-┊ کیفیت + 128 / 192 / 256 / 320
-┊ ریست صدا
-
-📻 رادیو آنلاین (شبکه‌های فعال روی سرور + خارجی)
-┊ لیست رادیو (۱۷ شبکه سراسری) | رادیو فارسی آنلاین | رادیو خارجی
-┊ سرچ رادیو + نام یا ژانر (جوان، آوا، ورزش، لوفای...)
-┊ پخش رادیو + شماره (۱ تا ۱۷) / نام / لینک (یا ریپلای)
-┊ افزودن رادیو نام ایستگاه | لینک (ادمین)
-┊ حذف رادیو + نام یا شماره (ادمین)
-
-🎤 ویس‌چت
-┊ کال | جوین | خروج | قطع کال
-
-📁 لیست شخصی و مسابقه
-┊ لیست 1 تا 3 (ریپلای) | پخش لیست 1 تا 3
-┊ نمایش لیست | پاک لیست + شماره
-┊ شروع مسابقه + تعداد راند | راهنمایی
-┊ امتیاز مسابقه | پایان مسابقه
-
-⚙️ اطلاعات و مدیریت
-┊ وضعیت | اشتراک | پینگ | مقام من
-┊ روشن | خاموش | تغییر وضعیت
-┊ تنظیم تارگت | حذف تارگت | تارگت من
-┊ ادمین / لغو ادمین | لیست ادمین
-┊ ویژه / حذف ویژه | لیست ویژه"""
-
-
-# ==================== موتور پخش و کنترل ویس‌چت ====================
-async def _close_vc_conn(vc_conn):
-    if not vc_conn:
-        return
-    for method_name in ("stop", "leave", "close", "disconnect"):
-        method = getattr(vc_conn, method_name, None)
-        if callable(method):
-            try:
-                res = method()
-                if asyncio.iscoroutine(res):
-                    await res
-            except Exception:
-                pass
-
-
-async def _try_vc_method(vc_conn, names):
-    if not vc_conn:
-        return False
-    for name in names:
-        method = getattr(vc_conn, name, None)
-        if callable(method):
-            try:
-                res = method()
-                if asyncio.iscoroutine(res):
-                    await res
-                return True
-            except Exception:
-                pass
-    return False
-
-
-async def _send_audio_background(client, chat_guid, file_path, title):
-    """ارسال غیرمسدودکننده فایل MP3 با نام تمیز خود آهنگ و تگ ID3 واقعی (بدون پیشوند send_ و بدون هنرمند ناشناس)."""
-    src_path = str(file_path)
-    temp_dir = None
-    try:
-        await asyncio.sleep(2.0)
-        if not os.path.isfile(src_path):
-            return
-        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-        temp_dir = tempfile.mkdtemp(prefix="snd_", dir=DOWNLOAD_DIR)
-        clean_name = _clean_display_filename(title, fallback="Music")
-        upload_path = os.path.join(temp_dir, clean_name)
-        await asyncio.to_thread(_tag_mp3_copy_fast, src_path, upload_path, title)
-        sent = await asyncio.wait_for(
-            client.send_music(chat_guid, upload_path, caption=f"🎵 {title}"),
-            timeout=30,
-        )
-        _remember_bot_msg(sent)
-    except asyncio.TimeoutError:
-        print("Send Music Timeout (messenger CDN unreachable from server IP)", flush=True)
-    except Exception as send_err:
-        print("Send Music Error:", send_err, flush=True)
-    finally:
-        if temp_dir and os.path.isdir(temp_dir):
-            shutil.rmtree(temp_dir, ignore_errors=True)
-
-
-def _cleanup_radio_resources(proc=None, cleanup_paths=None, prefetch_task=None, relay_token=None):
-    if relay_token:
-        unregister_radio_relay(relay_token)
-    if prefetch_task and not prefetch_task.done():
+def _read_http_text(resp):
+    """خواندن پاسخ HTTP با پشتیبانی از فشرده‌سازی gzip."""
+    raw = resp.read()
+    enc = (resp.headers.get("Content-Encoding") or "").lower()
+    if "gzip" in enc or raw[:2] == b"\x1f\x8b":
         try:
-            prefetch_task.cancel()
+            raw = gzip.decompress(raw)
         except Exception:
             pass
-    if proc is not None:
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except Exception:
-                    proc.kill()
-        except Exception:
-            pass
-    for path in (cleanup_paths or ()):
-        if path and os.path.exists(path):
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+    return raw.decode("utf-8", errors="ignore")
 
 
-async def _prefetch_next_radio_chunk(chat_guid, stream_url, dest_path, seconds, volume, bass, treble, bitrate):
-    """ضبط پس‌زمینه قطعه بعدی رادیو در حین پخش قطعه فعلی برای جابه‌جایی بدون مکث."""
+def _mask_secret_url(url):
+    return re.sub(r"((?:api_key|apikey|key)=)[^&\s]+", r"\1***", str(url), flags=re.I)
+
+
+def _sanitize_http_url(url):
+    """کدگذاری امن فاصله‌ها و کاراکترهای فارسی و یکسان‌سازی پروتکل (Https -> https)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    raw = re.sub(r"^https?://", lambda m: m.group(0).lower(), raw, flags=re.I)
+    # اگر لینک از قبل تماماً ASCII و بدون فاصله/کاراکتر کنترلی است، دست‌نخورده برمی‌گردانیم
     try:
-        await asyncio.wait_for(
-            asyncio.to_thread(
-                capture_radio_buffer,
-                stream_url,
-                dest_path,
-                seconds,
-                volume,
-                bass,
-                treble,
-                bitrate,
-            ),
-            timeout=float(seconds) + 22.0,
-        )
-        return dest_path if (os.path.exists(dest_path) and os.path.getsize(dest_path) > 1024) else None
-    except asyncio.CancelledError:
-        _cleanup_radio_resources(None, [dest_path])
-        raise
+        raw.encode("ascii")
+        if not any(ch in raw for ch in (" ", "\t", "\r", "\n", "<", ">", '"', "{", "}", "|", "^", "`")):
+            return raw
+    except UnicodeEncodeError:
+        pass
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        path = urllib.parse.quote(parsed.path, safe="/%:@!$&'()*+,;=-._~")
+        query = urllib.parse.quote(parsed.query, safe="=%&/:@!$'()*+,;?-._~")
+        frag = urllib.parse.quote(parsed.fragment, safe="%-._~")
+        netloc = parsed.netloc
+        try:
+            netloc.encode("ascii")
+        except UnicodeEncodeError:
+            netloc = netloc.encode("idna").decode("ascii")
+        return urllib.parse.urlunsplit((parsed.scheme, netloc, path, query, frag))
     except Exception:
-        _cleanup_radio_resources(None, [dest_path])
-        return None
+        return raw.replace(" ", "%20")
 
 
-async def _on_track_finished(client, chat_guid, reply, finished_track, prefetched_task=None, prefetched_path=None):
-    """مدیریت خودکار ادامه رادیو بافرشده (با استفاده از پیش‌ضبط پس‌زمینه)، تکرار آهنگ، تکرار لیست، شافل و صف."""
-    p = get_player(chat_guid)
-    if finished_track and finished_track.get("is_radio") and finished_track.get("radio_buffered") and finished_track.get("url"):
-        ready_file = None
-        if prefetched_task is not None:
-            try:
-                ready_file = await asyncio.wait_for(prefetched_task, timeout=20)
-            except Exception:
-                ready_file = None
-        if not ready_file and prefetched_path and os.path.exists(prefetched_path) and os.path.getsize(prefetched_path) > 1024:
-            ready_file = prefetched_path
-        await play_radio_stream(
-            client,
-            chat_guid,
-            reply,
-            finished_track["url"],
-            finished_track.get("title") or "رادیو زنده",
-            genre=finished_track.get("genre") or "",
-            country=finished_track.get("country") or "",
-            force_relay=True,
-            announce_card=False,
-            prefetched_file=ready_file,
-        )
-        return
-    if p.repeat == "track" and finished_track and finished_track.get("file") and os.path.exists(finished_track["file"]):
-        await play_track_file(
-            client, chat_guid, reply,
-            finished_track["file"],
-            finished_track.get("title") or "تکرار",
-            finished_track.get("duration") or 0,
-            source=finished_track.get("source") or "Repeat",
-            record_history=False,
-            send_file=False,
-        )
-        return
-
-    if p.repeat == "list" and finished_track and finished_track.get("file") and os.path.exists(finished_track["file"]):
-        p.queue.append(dict(finished_track))
-
-    while p.queue:
-        idx = random.randrange(len(p.queue)) if p.shuffle else 0
-        nxt = p.queue.pop(idx)
-        if nxt.get("file") and os.path.exists(nxt["file"]):
-            await play_track_file(
-                client, chat_guid, reply,
-                nxt["file"],
-                nxt.get("title") or "بعدی",
-                nxt.get("duration") or 0,
-                source=nxt.get("source") or "Queue",
-                record_history=True,
-            )
-            return
+def _get_parssource_proxy():
+    return (os.getenv("PARSSOURCE_PROXY") or os.getenv("IRAN_PROXY") or "").strip()
 
 
-async def live_progress_updater(client, chat_guid, reply, message_id, title, source, duration, base_offset=0):
-    p = get_player(chat_guid)
-    finished_track = dict(p.current) if p.current else None
-    _init_is_radio = bool((finished_track or {}).get("is_radio"))
-    last_rendered = build_progress_text(
-        title,
-        source,
-        base_offset,
-        0 if _init_is_radio else duration,
-        status=("پخش زنده رادیو 📻" if _init_is_radio else "در حال پخش ▶️"),
-        chat_guid=chat_guid,
-    )
-    try:
-        while True:
-            state = ACTIVE_TASKS.get(chat_guid)
-            if not state:
-                break
-
-            now_mono = time.monotonic()
-            if not p.paused:
-                dt = max(0.0, now_mono - state["last_tick"])
-                state["accumulated"] += dt * float(p.speed or 1.0)
-            state["last_tick"] = now_mono
-            elapsed = state["accumulated"]
-
-            is_live_radio = bool((finished_track or {}).get("is_radio"))
-            if duration and elapsed >= duration:
-                if not is_live_radio:
-                    final_text = build_progress_text(title, source, duration, duration, status="پایان پخش ✅", chat_guid=chat_guid)
-                    if final_text != last_rendered and message_id:
-                        try:
-                            await client.edit_message(chat_guid, message_id, final_text)
-                        except Exception:
-                            pass
-                ACTIVE_TASKS.pop(chat_guid, None)
-                await _close_vc_conn(state.get("player") or p.vc_conn)
-                pf_task = state.get("radio_prefetch_task")
-                pf_path = state.get("radio_prefetch_path")
-                _cleanup_radio_resources(
-                    state.get("radio_proc"),
-                    state.get("radio_cleanup"),
-                    prefetch_task=None,
-                    relay_token=state.get("radio_relay_token"),
-                )
-                p.vc_conn = None
-                p.current = None
-                p.paused = False
-                p.position = 0.0
-                if finished_track and not is_live_radio:
-                    p.history.append(finished_track)
-                    if len(p.history) > 50:
-                        del p.history[:-50]
-                _track_bg_task(_on_track_finished(client, chat_guid, reply, finished_track, prefetched_task=pf_task, prefetched_path=pf_path))
-                break
-
-            status_lbl = "توقف موقت ⏸" if p.paused else ("پخش زنده رادیو 📻" if is_live_radio else "در حال پخش ▶️")
-            shown_dur = 0 if is_live_radio else duration
-            text = build_progress_text(title, source, elapsed, shown_dur, status=status_lbl, chat_guid=chat_guid)
-            if text != last_rendered and message_id:
-                try:
-                    await client.edit_message(chat_guid, message_id, text)
-                    last_rendered = text
-                except Exception:
-                    pass
-            base_sleep = 30.0 if (is_live_radio and not duration) else 5.0
-            if duration and not p.paused:
-                remaining_sec = max(0.25, (duration - elapsed) / max(0.5, float(p.speed or 1.0)))
-                await asyncio.sleep(min(base_sleep, remaining_sec))
-            else:
-                await asyncio.sleep(base_sleep)
-    except asyncio.CancelledError:
-        elapsed = get_current_elapsed(chat_guid)
-        stopped_text = build_progress_text(title, source, elapsed, duration, status="متوقف شد ⏹", chat_guid=chat_guid)
-        if stopped_text != last_rendered and message_id:
-            try:
-                await client.edit_message(chat_guid, message_id, stopped_text)
-            except Exception:
-                pass
-        raise
+def _open_url_smart(req, timeout=10, ctx=None, proxy_url=""):
+    if proxy_url and proxy_url.startswith(("http://", "https://")):
+        handlers = [urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})]
+        if ctx is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout, context=ctx)
 
 
-async def stop_playback(chat_guid, record_history=False):
-    p = get_player(chat_guid)
-    prev_track = dict(p.current) if p.current else None
-    state = ACTIVE_TASKS.pop(chat_guid, None)
-    if not state:
-        await _close_vc_conn(p.vc_conn)
-        p.vc_conn = None
-        p.current = None
-        p.paused = False
-        p.position = 0.0
-        if record_history and prev_track:
-            p.history.append(prev_track)
-            if len(p.history) > 50:
-                del p.history[:-50]
-        return False
-
-    progress_task = state.get("progress_task")
-    if progress_task and not progress_task.done() and progress_task is not asyncio.current_task():
-        progress_task.cancel()
-        try:
-            await progress_task
-        except asyncio.CancelledError:
-            pass
-
-    await _close_vc_conn(state.get("player") or p.vc_conn)
-    extra_clean = list(state.get("radio_cleanup") or [])
-    if state.get("radio_prefetch_path"):
-        extra_clean.append(state["radio_prefetch_path"])
-    _cleanup_radio_resources(state.get("radio_proc"), extra_clean, prefetch_task=state.get("radio_prefetch_task"), relay_token=state.get("radio_relay_token"))
-    p.vc_conn = None
-    p.current = None
-    p.paused = False
-    p.position = 0.0
-    if record_history and prev_track:
-        p.history.append(prev_track)
-        if len(p.history) > 50:
-            del p.history[:-50]
-    return True
-
-
-async def restart_with_effects(client, chat_guid, reply, explicit_seek=None):
-    """اعمال آنی اکولایزر یا جابه‌جایی زمان روی آهنگ در حال پخش با قفل اختصاصی هر گروه."""
-    p = get_player(chat_guid)
-    if p.current and p.current.get("is_radio") and p.current.get("url"):
-        cur = dict(p.current)
-        return await play_radio_stream(
-            client,
-            chat_guid,
-            reply,
-            cur["url"],
-            cur.get("title") or "رادیو زنده",
-            genre=cur.get("genre") or "",
-            country=cur.get("country") or "",
-            force_relay=True,
-            announce_card=False,
-        )
-    async with get_fx_lock(chat_guid):
-        if not p.current or not p.current.get("file"):
-            return False
-        orig_file = p.current["file"]
-        if not os.path.exists(orig_file) or not client or not chat_guid:
-            return False
-
-        state = ACTIVE_TASKS.get(chat_guid, {})
-        duration = int(p.current.get("duration") or 0)
-        if explicit_seek is not None:
-            seek_sec = max(0, int(explicit_seek))
-        else:
-            seek_sec = max(0, int(get_current_elapsed(chat_guid)))
-        if duration > 1:
-            seek_sec = min(seek_sec, duration - 1)
-
-        fx_file = os.path.join(DOWNLOAD_DIR, f"fx_{_chat_hash(chat_guid)}_{int(time.time() * 1000)}.mp3")
-        try:
-            await asyncio.to_thread(
-                apply_audio_effects,
-                orig_file,
-                fx_file,
-                volume=p.volume,
-                speed=p.speed,
-                bass=p.bass,
-                treble=p.treble,
-                seek_sec=seek_sec,
-                bitrate=f"{p.quality}k",
-            )
-        except Exception as fx_err:
-            await reply(f"✕ خطا در پردازش افکت صوتی: {fx_err}")
-            return False
-
-        if not os.path.exists(fx_file) or os.path.getsize(fx_file) <= 1024:
-            await reply("✕ خطا در پردازش افکت صوتی.")
-            return False
-
-        # اگر در حین پردازش FFmpeg پخش متوقف شده باشد، از شروع مجدد جلوگیری می‌کنیم
-        if not p.current or p.current.get("file") != orig_file:
-            _cleanup_chat_fx_files(chat_guid)
-            return False
-
-        old_task = state.get("progress_task")
-        if old_task and not old_task.done():
-            old_task.cancel()
-            try:
-                await old_task
-            except asyncio.CancelledError:
-                pass
-
-        await _close_vc_conn(state.get("player") or p.vc_conn)
-        p.position = float(seek_sec)
-        p.paused = False
-        try:
-            p.vc_conn = await asyncio.wait_for(
-                client.voice_chat_player(chat_guid, Path(fx_file)),
-                timeout=20,
-            )
-        except Exception as vc_err:
-            await reply(f"⚠️ خطا در اتصال مجدد به ویس‌چت پس از اعمال افکت:\n{vc_err}")
-            return False
-
-        _cleanup_chat_fx_files(chat_guid, keep_file=fx_file)
-
-        title = p.current.get("title") or "نامشخص"
-        source = p.current.get("source") or "Music"
-        msg_id = state.get("msg_id")
-        now_mono = time.monotonic()
-        ACTIVE_TASKS[chat_guid] = {
-            "player": p.vc_conn,
-            "progress_task": None,
-            "msg_id": msg_id,
-            "start_time": time.time(),
-            "last_tick": now_mono,
-            "accumulated": float(seek_sec),
-        }
-        if msg_id:
-            ACTIVE_TASKS[chat_guid]["progress_task"] = asyncio.create_task(
-                live_progress_updater(client, chat_guid, reply, msg_id, title, source, duration, base_offset=seek_sec)
-            )
-        return True
-
-
-async def play_track_file(
-    client,
-    chat_guid,
-    reply,
-    file_path,
-    title,
-    duration=0,
-    source="Rubika",
-    record_history=True,
-    send_file=True,
-):
-    """پخش فایل آماده در ویس‌چت همراه با اعمال خودکار اکولایزر، فریم آنلاین و ارسال غیرمسدودکننده فایل."""
-    p = get_player(chat_guid)
-    await stop_playback(chat_guid, record_history=record_history)
-    if (not duration or duration <= 0) and file_path and os.path.exists(file_path):
-        duration = await asyncio.to_thread(get_audio_duration, str(file_path))
-
-    p.position = 0.0
-    p.paused = False
-    p.current = {"title": title, "url": "", "duration": int(duration or 0), "file": str(file_path), "source": source}
-
-    if not (client and file_path and os.path.exists(file_path)):
-        return await reply(f"▶️ آماده پخش: {title}")
-
-    play_path = str(file_path)
-    if _has_active_eq(p):
-        fx_file = os.path.join(DOWNLOAD_DIR, f"fx_{_chat_hash(chat_guid)}_{int(time.time() * 1000)}.mp3")
-        try:
-            await asyncio.to_thread(
-                apply_audio_effects,
-                str(file_path),
-                fx_file,
-                volume=p.volume,
-                speed=p.speed,
-                bass=p.bass,
-                treble=p.treble,
-                seek_sec=0,
-                bitrate=f"{p.quality}k",
-            )
-            if os.path.exists(fx_file) and os.path.getsize(fx_file) > 1024:
-                play_path = fx_file
-                _cleanup_chat_fx_files(chat_guid, keep_file=fx_file)
-        except Exception as fx_err:
-            print(f"[EQ Pre-Apply Error] {fx_err}", flush=True)
-
-    try:
-        p.vc_conn = await asyncio.wait_for(
-            client.voice_chat_player(chat_guid, Path(play_path)),
-            timeout=20,
-        )
-    except Exception as vc_err:
-        p.vc_conn = None
-        await reply(f"⚠️ فایل آماده شد اما اتصال به ویس‌چت ناموفق بود:\n{vc_err}")
-        if send_file and db.is_send_audio_enabled(chat_guid) and source != "Rubika":
-            _track_bg_task(_send_audio_background(client, chat_guid, file_path, title))
-        return
-
-    sent_msg = await reply(build_progress_text(title, source, 0, duration, status="در حال پخش ▶️", chat_guid=chat_guid))
-    msg_id = _remember_bot_msg(sent_msg)
-
-    now_mono = time.monotonic()
-    ACTIVE_TASKS[chat_guid] = {
-        "player": p.vc_conn,
-        "progress_task": None,
-        "msg_id": msg_id,
-        "start_time": time.time(),
-        "last_tick": now_mono,
-        "accumulated": 0.0,
+def _http_get_json(url, headers=None, timeout=10, retries=1, proxy_url=""):
+    req_headers = {
+        "User-Agent": UA_DESKTOP,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
+        "Accept-Encoding": "gzip",
+        "Connection": "close",
     }
-    if msg_id:
-        ACTIVE_TASKS[chat_guid]["progress_task"] = asyncio.create_task(
-            live_progress_updater(client, chat_guid, reply, msg_id, title, source, duration)
-        )
-
-    if send_file and db.is_send_audio_enabled(chat_guid) and source != "Rubika":
-        _track_bg_task(_send_audio_background(client, chat_guid, file_path, title))
-
-
-async def play_radio_stream(
-    client,
-    chat_guid,
-    reply,
-    stream_url,
-    title="",
-    genre="",
-    country="",
-    bitrate=0,
-    force_relay=False,
-    announce_card=True,
-    prefetched_file=None,
-    silent_errors=False,
-):
-    """پخش زنده رادیو بدون قفل‌شدن (استریم مستقیم -> بافر دوگانه سریع با پیش‌ضبط پس‌زمینه)."""
-    p = get_player(chat_guid)
-    prev_msg_id = (ACTIVE_TASKS.get(chat_guid) or {}).get("msg_id") if not announce_card else None
-    await stop_playback(chat_guid, record_history=False)
-
-    final_url = stream_url
-    icy_name = ""
-    if not prefetched_file:
-        try:
-            resolved = await asyncio.wait_for(
-                asyncio.to_thread(resolve_radio_stream, stream_url),
-                timeout=10,
-            )
-            final_url = resolved.get("url") or stream_url
-            icy_name = resolved.get("icy_name") or ""
-        except Exception as err:
-            if not silent_errors:
-                await reply(f"✕ خطا در اتصال به ایستگاه رادیو:\n{err}")
-            return False
-
-    display_title = (title or icy_name or urllib.parse.urlparse(final_url).netloc or "رادیو زنده").strip()
-    source_lbl = f"Radio ({genre})" if genre else "Radio"
-
-    p.position = 0.0
-    p.paused = False
-    p.current = {
-        "title": display_title,
-        "url": final_url,
-        "duration": 0,
-        "file": "",
-        "source": source_lbl,
-        "is_radio": True,
-        "genre": genre,
-        "country": country,
-        "radio_buffered": False,
-    }
-
-    if not client:
-        if announce_card:
-            await reply(f"📻 آماده پخش زنده: {display_title}")
-        return True
-
-    eq_active = (
-        int(p.volume) != 100
-        or int(p.bass) > 0
-        or int(p.treble) > 0
-    )
-    radio_br = RADIO_BITRATE if int(p.quality) == 320 else f"{min(int(p.quality), 192)}k"
-    vc_conn = None
-    radio_relay_token = None
-    radio_cleanup = []
-    radio_prefetch_task = None
-    radio_prefetch_path = None
-    mode_duration = 0
+    if headers:
+        req_headers.update(headers)
+    clean_url = _sanitize_http_url(url)
+    safe_url = _mask_secret_url(clean_url)
     last_err = None
+    ssl_unverified = False
+    max_tries = max(1, int(retries))
 
-    # لایه ۱ (اصلی و بدون قطع‌ووصلی): رله محلی HTTP با بافر حافظه‌ای (Jitter Buffer ~۴ ثانیه) و اتصال مجدد خودکار
-    if not prefetched_file and shutil.which("ffmpeg"):
-        relay = None
-        token = None
+    for attempt in range(1, max_tries + 2):
+        ctx = ssl._create_unverified_context() if ssl_unverified else None
         try:
-            relay = RadioRelayStream(
-                final_url,
-                volume=p.volume,
-                bass=p.bass,
-                treble=p.treble,
-                bitrate=radio_br,
-            )
-            await asyncio.wait_for(asyncio.to_thread(relay.start, 9.0), timeout=11.0)
-            token = register_radio_relay(relay)
-            local_url = f"http://127.0.0.1:{HTTP_SERVER_PORT}/radio/{token}.mp3"
-            vc_conn = await asyncio.wait_for(
-                client.voice_chat_player(chat_guid, local_url),
-                timeout=14,
-            )
-            radio_relay_token = token
-        except Exception as err:
-            last_err = err
-            if token:
-                unregister_radio_relay(token)
-            elif relay is not None:
-                relay.stop()
-            vc_conn = None
-
-    # لایه ۲: استریم مستقیم HTTP/HTTPS (در صورت نبود ffmpeg یا عدم دسترسی به رله محلی)
-    if vc_conn is None and not force_relay and not eq_active and not prefetched_file:
-        try:
-            vc_conn = await asyncio.wait_for(
-                client.voice_chat_player(chat_guid, final_url),
-                timeout=12,
-            )
-        except Exception as err:
-            last_err = err
-            vc_conn = None
-
-    # لایه ۳: بافر دوگانه هم‌تراز (فقط اگر نسخه rubpy فقط فایل لوکال بپذیرد)
-    if vc_conn is None:
-        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-        buf_path = prefetched_file or os.path.join(DOWNLOAD_DIR, f"radiobuf_{_chat_hash(chat_guid)}_{int(time.time() * 1000)}.mp3")
-        try:
-            if not prefetched_file:
-                if announce_card and not silent_errors:
-                    await reply(f"📻 ایستگاه «{display_title}» متصل شد؛ آماده‌سازی بافر زنده ({RADIO_START_BUFFER_SECONDS} ثانیه) ...")
-                await asyncio.wait_for(
-                    asyncio.to_thread(
-                        capture_radio_buffer,
-                        final_url,
-                        buf_path,
-                        RADIO_START_BUFFER_SECONDS,
-                        p.volume,
-                        p.bass,
-                        p.treble,
-                        radio_br,
-                    ),
-                    timeout=float(RADIO_START_BUFFER_SECONDS) + 20.0,
-                )
-            vc_conn = await asyncio.wait_for(
-                client.voice_chat_player(chat_guid, Path(buf_path)),
-                timeout=15,
-            )
-            radio_cleanup.append(buf_path)
-            p.current["file"] = buf_path
-            p.current["radio_buffered"] = True
-            mode_duration = await asyncio.to_thread(get_audio_duration, buf_path) or RADIO_START_BUFFER_SECONDS
-            p.current["duration"] = mode_duration
-
-            # مدت قطعه بعدی هم‌تراز و کمی کوتاه‌تر/مساوی با قطعه فعلی تا قبل از اتمام آماده شود
-            next_dur = min(RADIO_BUFFER_SECONDS, max(15, int(mode_duration)))
-            next_path = os.path.join(DOWNLOAD_DIR, f"radiobuf_{_chat_hash(chat_guid)}_next_{int(time.time() * 1000)}.mp3")
-            radio_prefetch_path = next_path
-            radio_prefetch_task = _track_bg_task(
-                _prefetch_next_radio_chunk(
-                    chat_guid,
-                    final_url,
-                    next_path,
-                    next_dur,
-                    p.volume,
-                    p.bass,
-                    p.treble,
-                    radio_br,
-                )
-            )
-        except Exception as err:
-            last_err = err
-            _cleanup_radio_resources(None, [buf_path], prefetch_task=radio_prefetch_task)
-            radio_prefetch_task = None
-            radio_prefetch_path = None
-            vc_conn = None
-
-    if vc_conn is None:
-        p.current = None
-        p.vc_conn = None
-        if not silent_errors:
-            await reply(f"⚠️ اتصال به ویس‌چت برای پخش رادیو ناموفق بود:\n{last_err}")
-        return False
-
-    p.vc_conn = vc_conn
-    msg_id = prev_msg_id
-    if announce_card or not msg_id:
-        sent_msg = await reply(
-            build_progress_text(display_title, source_lbl, 0, 0, status="پخش زنده رادیو 📻", chat_guid=chat_guid)
-        )
-        msg_id = _remember_bot_msg(sent_msg)
-
-    now_mono = time.monotonic()
-    ACTIVE_TASKS[chat_guid] = {
-        "player": p.vc_conn,
-        "progress_task": None,
-        "msg_id": msg_id,
-        "start_time": time.time(),
-        "last_tick": now_mono,
-        "accumulated": 0.0,
-        "radio_proc": None,
-        "radio_relay_token": radio_relay_token,
-        "radio_cleanup": radio_cleanup,
-        "radio_prefetch_task": radio_prefetch_task,
-        "radio_prefetch_path": radio_prefetch_path,
-    }
-    if msg_id or mode_duration > 0:
-        ACTIVE_TASKS[chat_guid]["progress_task"] = asyncio.create_task(
-            live_progress_updater(client, chat_guid, reply, msg_id, display_title, source_lbl, mode_duration)
-        )
-    return True
-
-
-def _format_radio_list_lines(header, stations):
-    lines = [header, DIV]
-    for st in stations:
-        extra = []
-        if st.get("genre"):
-            extra.append(st["genre"])
-        if st.get("bitrate"):
-            extra.append(f"{st['bitrate']}k")
-        suffix = f" ({' • '.join(extra)})" if extra else ""
-        lines.append(f"{st['id']}. {st['title']}{suffix}")
-    lines.append(f"{DIV}\n💡 برای پخش زنده، شماره ایستگاه را ارسال کنید.")
-    return "\n".join(lines)
-
-
-def _format_irib_list_lines(stations, header="◄ لیست رادیو 〔 📻 〕"):
-    lines = [header, ""]
-    for st in stations:
-        num_fa = en_to_fa_digits(st["id"])
-        lines.append(f"⁍ {num_fa}. {st['title']}")
-    lines.append("\n💡 برای پخش زنده، شماره ایستگاه یا «پخش رادیو + نام/شماره» را ارسال کنید.")
-    return "\n".join(lines)
-
-
-async def play_irib_station(client, chat_guid, reply, station, silent_errors=False):
-    """پخش زنده هر یک از ۱۰۴ شبکه رادیو و رادیو نما (ابتدا اتصال فوری به لینک مستقیم/پیش‌فرض، سپس آینه‌ها)."""
-    title = station.get("title") or "رادیو ایران"
-    genre = station.get("genre") or ("رادیو نما 📺" if station.get("kind") == "nama" else "صداوسیما 🇮🇷")
-    country = station.get("country") or "Iran"
-
-    direct_url = (station.get("url") or "").strip()
-    if direct_url:
-        direct_url = re.sub(r"^https?://", lambda x: x.group(0).lower(), direct_url, flags=re.I)
-        ok_direct = await play_radio_stream(
-            client,
-            chat_guid,
-            reply,
-            direct_url,
-            title=title,
-            genre=genre,
-            country=country,
-            bitrate=station.get("bitrate") or 128,
-            silent_errors=True,
-        )
-        if ok_direct:
-            return True
-
-    try:
-        candidate_urls = await asyncio.wait_for(
-            asyncio.to_thread(resolve_irib_station_urls, station, db.get_custom_radios()),
-            timeout=14,
-        )
-    except Exception:
-        candidate_urls = []
-    if direct_url:
-        candidate_urls = [u for u in candidate_urls if u != direct_url]
-
-    if not candidate_urls:
-        if not silent_errors:
-            hint = "\n💡 در Railway برخی سرورهای صداوسیما روی IP خارج محدودند؛ می‌توانید متغیر RADIO_PROXY تنظیم کنید یا با «افزودن رادیو نام | لینک» لینک مستقیم ثبت کنید." if IS_RAILWAY else ""
-            await reply(f"✕ لینک استریم فعالی برای «{title}» پیدا نشد.{hint}")
-        return False
-
-    urls_to_try = candidate_urls[:10]
-    for idx_u, stream_u in enumerate(urls_to_try):
-        is_last = idx_u == len(urls_to_try) - 1
-        ok = await play_radio_stream(
-            client,
-            chat_guid,
-            reply,
-            stream_u,
-            title=title,
-            genre=genre,
-            country=country,
-            bitrate=station.get("bitrate") or 128,
-            silent_errors=(not is_last) or silent_errors,
-        )
-        if ok:
-            return True
-
-    if not silent_errors and IS_RAILWAY and not (os.getenv("RADIO_PROXY") or os.getenv("IRAN_PROXY") or "").strip():
-        await reply(
-            f"ℹ️ اگر سرورهای صداوسیما روی IP خارج از کشور Railway پاسخ ندهند، "
-            f"می‌توانید متغیر RADIO_PROXY (پروکسی ایران) را در Railway ست کنید "
-            f"یا لینک مستقیم «{title}» را با دستور زیر ذخیره کنید:\n"
-            f"افزودن رادیو {title} | لینک_استریم"
-        )
-    return False
-
-
-def _extract_query_and_page(raw_query):
-    """جداسازی شماره صفحه اختیاری (مثلاً «محسن چاوشی صفحه 2») از متن جست‌وجو."""
-    q = (raw_query or "").strip()
-    page = 1
-    m = RE_PAGE_SUFFIX.search(q)
-    if m:
-        try:
-            page = max(1, min(50, int(m.group(1))))
-        except ValueError:
-            page = 1
-        q = q[: m.start()].strip()
-    return q, page
-
-
-def _format_music_search_lines(header, results, page=1, is_8d=False):
-    page_tag = f" (صفحه {page})" if page > 1 else ""
-    lines = [f"{header}{page_tag}", DIV]
-    for r in results:
-        meta = []
-        if r.get("duration"):
-            meta.append(format_time(r["duration"]))
-        quals = r.get("qualities") or []
-        if quals:
-            meta.append("/".join(quals[:2]))
-        site = (r.get("site") or "").strip()
-        if site:
-            meta.append(site)
-        suffix = f" ({' • '.join(meta)})" if meta else ""
-        lines.append(f"{r['id']}. {r['title']}{suffix}")
-    action_txt = "پخش هشت‌بعدی" if is_8d else "دانلود و پخش"
-    lines.append(f"{DIV}\n💡 برای {action_txt}، شماره نتیجه را ارسال کنید (یا «صفحه بعد» برای صفحه {page + 1}).")
-    return "\n".join(lines)
-
-
-async def _prepare_replied_track(client, chat_guid, replied_msg, reply):
-    """دانلود یا جست‌وجوی پیام ریپلای‌شده و بازگرداندن دیکشنری ترک آماده پخش."""
-    rmsg = await fetch_replied_message(client, chat_guid, replied_msg)
-    if not rmsg:
-        raise RuntimeError("پیام ریپلای‌شده دریافت نشد.")
-    file_inline = rmsg.get("file_inline")
-    if isinstance(file_inline, dict) and file_inline.get("file_id"):
-        dl_dir = Path(DOWNLOAD_DIR)
-        dl_dir.mkdir(exist_ok=True)
-        orig_name = _safe_filename(file_inline.get("file_name") or f"reply_{replied_msg}.mp3", fallback=f"reply_{replied_msg}.mp3")
-        raw_path = dl_dir / f"raw_{int(time.time() * 1000) % 100000}_{orig_name}"
-        try:
-            await client.download(file_inline, save_as=str(raw_path))
-        except Exception:
-            await client.download_file(file_inline, str(raw_path))
-        if not raw_path.exists() or raw_path.stat().st_size == 0:
-            raise RuntimeError("دانلود فایل صوتی ریپلای‌شده ناموفق بود.")
-        mp3_path = dl_dir / f"reply_{_chat_hash(f'{chat_guid}:{replied_msg}')}.mp3"
-        try:
-            final_path = await asyncio.to_thread(convert_video_to_mp3, str(raw_path), str(mp3_path))
+            req = urllib.request.Request(clean_url, headers=req_headers)
+            with _open_url_smart(req, timeout=timeout, ctx=ctx, proxy_url=proxy_url) as resp:
+                raw = _read_http_text(resp)
+                if not raw.strip():
+                    raise RuntimeError(f"پاسخ خالی از {safe_url}")
+                return json.loads(raw)
+        except urllib.error.HTTPError as e:
+            body = ""
             try:
-                if raw_path.exists() and os.path.abspath(str(raw_path)) != os.path.abspath(final_path):
-                    raw_path.unlink()
-            except OSError:
-                pass
-        except Exception:
-            final_path = str(raw_path)
-        dur = int(file_inline.get("time") or 0) or await asyncio.to_thread(get_audio_duration, str(final_path))
-        return {"title": Path(orig_name).stem, "file": str(final_path), "duration": dur, "source": "Rubika"}
-
-    rtext = (rmsg.get("text") or "").strip()
-    if rtext:
-        url = extract_first_url(rtext)
-        if url and is_spotify_url(url):
-            await reply("🎧 در حال دانلود مستقیم از اسپاتیفای ...")
-            track = await run_download_with_timeout(download_spotify_audio, url)
-            return {"title": track.get("title") or "Spotify", "file": track.get("file"), "duration": track.get("duration") or 0, "source": "Spotify"}
-        if url and is_youtube_url(url):
-            await reply("🎬 در حال دانلود مستقیم از یوتیوب ...")
-            track = await run_download_with_timeout(download_audio, url)
-            return {"title": track.get("title") or "YouTube", "file": track.get("file"), "duration": track.get("duration") or 0, "source": track.get("source") or "YouTube"}
-        await reply(f"⏳ در حال جست‌وجو و دانلود: «{rtext}»")
-        track = await run_download_with_timeout(download_audio, rtext)
-        return {"title": track.get("title") or rtext, "file": track.get("file"), "duration": track.get("duration") or 0, "source": track.get("source") or "Music"}
-
-    raise RuntimeError("پیام ریپلای‌شده شامل فایل صوتی، لینک یا نام آهنگ نیست.")
-
-
-def _pick_next_game_song(p):
-    used = set(p.game.get("used") or [])
-    pool = [s for s in GAME_SONGS if s["answer"] not in used] or list(GAME_SONGS)
-    picked = random.choice(pool)
-    used.add(picked["answer"])
-    p.game["used"] = list(used)
-    p.game["answer"] = picked["answer"]
-    p.game["hint"] = picked["hint"]
-    return picked
-
-
-# ==================== پردازش دستورات ربات ====================
-async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=None, client=None):
-    t = fa_to_en_digits(text.strip())
-    start_ts = time.time()
-    p = get_player(chat_guid)
-
-    # ---------- اشتراک و شارژ گروه ----------
-    if t.startswith("شارژ "):
-        if not is_creator(user_guid):
-            return await reply("⛔️ این دستور فقط برای سازنده ربات مجاز است.")
-        parts = t.split()
-        if len(parts) < 2 or not parts[1].isdigit() or int(parts[1]) <= 0:
-            return await reply("⚠️ فرمت صحیح:\nشارژ 30")
-        days = int(parts[1])
-        db.charge_group(chat_guid, days)
-        rem_days = int(db.get_group_charge_remaining(chat_guid) // 86400)
-        return await reply(f"✓ اشتراک گروه به مدت {days} روز تمدید شد.\n⏳ اعتبار باقی‌مانده: {rem_days} روز")
-
-    if t == "لغو شارژ":
-        if not is_creator(user_guid):
-            return await reply("⛔️ این دستور فقط برای سازنده ربات مجاز است.")
-        if db.remove_group_charge(chat_guid):
-            return await reply("✓ اشتراک این گروه با موفقیت لغو شد.")
-        return await reply("ℹ️ این گروه اشتراک فعالی ندارد.")
-
-    if t in ("وضعیت اشتراک", "اعتبار گروه", "اشتراک"):
-        return await reply(build_subscription_text(chat_guid))
-
-    if chat_guid and not db.is_group_charged(chat_guid) and not is_creator(user_guid):
-        return
-
-    if not db.data.get("active", True) and not (is_owner(user_guid) and t in ("فعال", "روشن", "تغییر وضعیت")):
-        return
-
-    # ---------- اطلاعات عمومی ----------
-    if t == "راهنما":
-        return await reply(HELP_TEXT)
-
-    if t == "پینگ":
-        ms = max(1, int((time.time() - start_ts) * 1000))
-        return await reply(f"🏓 پینگ سرور: {ms}ms")
-
-    if t == "تست وبسرویس" or t.startswith("تست سرچ"):
-        if not db.is_admin(user_guid):
-            return await reply("⛔️ این دستور فقط برای مالک و ادمین مجاز است.")
-        test_q = t.replace("تست وبسرویس", "").replace("تست سرچ", "").strip() or "محسن چاوشی"
-        await reply(f"🧪 در حال تست اتصال به apis.parssource.ir/smusic برای «{test_q}» ...")
-        res = await asyncio.to_thread(test_parssource_api, test_q)
-        if not res.get("ok"):
-            return await reply(f"✕ خطا در اتصال به وب‌سرویس ({res.get('ms', 0)}ms):\n{res.get('error')}")
-        quals = "/".join(res.get("first_qualities") or []) or "نامشخص"
-        return await reply(
-            f"✅ وب‌سرویس Parssource smusic متصل است!\n{DIV}\n"
-            f"◉ زمان پاسخ: {res['ms']}ms\n"
-            f"◉ تعداد نتایج خوانده‌شده: {res['count']}\n"
-            f"◉ کلیدهای JSON: {', '.join(res.get('raw_keys') or [])}\n"
-            f"◉ نتیجه اول: {res.get('first_title') or 'ندارد'}\n"
-            f"◉ سایت منبع: {res.get('first_site') or 'نامشخص'} | کیفیت: {quals}\n"
-            f"◉ لینک مستقیم MP3: {'دارد ✓' if res.get('first_has_mp3') else 'ندارد ✕'}"
-        )
-
-    if t == "وضعیت":
-        st = "🟢 روشن" if db.data.get("active", True) else "🔴 خاموش"
-        cur = p.current["title"] if p.current else "پخشی فعال نیست"
-        return await reply(
-            f"📊 وضعیت ربات\n{DIV}\n"
-            f"◉ حالت: {st}\n"
-            f"◉ در حال پخش: {cur}\n"
-            f"◉ صف انتظار: {len(p.queue)} آهنگ\n"
-            f"◉ کیفیت خروجی: {p.quality}kbps"
-        )
-
-    if t == "مقام من":
-        role = (
-            "سازنده 🛠" if is_creator(user_guid)
-            else "مالک 👑" if is_owner(user_guid)
-            else "ادمین 🛡" if db.is_admin(user_guid)
-            else "کاربر ویژه ⭐" if db.is_vip(user_guid)
-            else "کاربر عادی 👤"
-        )
-        return await reply(f"🎖 مقام شما در ربات: {role}")
-
-    if t == "سازنده":
-        creator = os.getenv("CREATOR_NAME", "مهدی").strip()
-        channel = os.getenv("CHANNEL_ID", "").strip()
-        extra = f"\n📢 کانال رسمی: {channel}" if channel else ""
-        return await reply(f"🛠 سازنده ربات: {creator}{extra}")
-
-    # ---------- افزودن به صف ----------
-    if t in ("افزودن به صف", "اضافه به صف") and replied_msg:
-        await reply("⏳ در حال افزودن پیام ریپلای‌شده به صف ...")
-        try:
-            item = await _prepare_replied_track(client, chat_guid, replied_msg, reply)
-            if not p.current:
-                return await play_track_file(client, chat_guid, reply, item["file"], item["title"], item["duration"], source=item["source"])
-            p.queue.append(item)
-            return await reply(f"➕ به صف اضافه شد (#{len(p.queue)}):\n🎼 {item['title']}")
-        except Exception as e:
-            return await reply(f"✕ خطا در افزودن به صف: {e}")
-
-    if RE_ADD_QUEUE.match(t):
-        query = RE_ADD_QUEUE.sub("", t).strip()
-        if not query:
-            return await reply("⚠️ نام آهنگ یا لینک را بعد از دستور بنویسید.")
-        await reply(f"⏳ در حال دانلود برای صف: «{query}» ...")
-        try:
-            track = await run_download_with_timeout(download_audio, query)
-            item = {
-                "title": track.get("title") or query,
-                "file": track.get("file"),
-                "duration": track.get("duration") or 0,
-                "source": track.get("source") or "Queue",
-            }
-            if not p.current:
-                return await play_track_file(client, chat_guid, reply, item["file"], item["title"], item["duration"], source=item["source"])
-            p.queue.append(item)
-            return await reply(f"➕ به صف اضافه شد (#{len(p.queue)}):\n🎼 {item['title']}")
-        except Exception as e:
-            return await reply(f"✕ خطا در افزودن به صف: {e}")
-
-    # ---------- رادیو آنلاین (لیست ۱۰۴ شبکه صداوسیما + خارجی + سفارشی + پخش زنده) ----------
-    if t in ("لیست رادیو", "رادیوها", "رادیو ها", "ایستگاه های رادیو", "ایستگاه‌های رادیو", "رادیو ایرانی", "رادیو فارسی"):
-        stations = get_irib_radio_catalog(custom_stations=db.get_custom_radios(), category="all")
-        p.last_search[user_guid] = stations
-        return await reply(_format_irib_list_lines(stations, header="◄ لیست رادیو 〔 📻 〕"))
-
-    if t in ("لیست رادیو خارجی", "رادیو خارجی", "رادیوهای خارجی"):
-        stations = get_builtin_radio_stations(custom_stations=db.get_custom_radios())
-        p.last_search[user_guid] = stations
-        return await reply(_format_radio_list_lines("🌍 ایستگاه‌های رادیو خارجی 24/7", stations))
-
-    if t in ("رادیو بدون پروکسی", "رادیو فارسی آنلاین", "رادیو فارسی زنده", "رادیو آنلاین فارسی"):
-        await reply("📻 در حال دریافت ایستگاه‌های فارسی زنده و بدون نیاز به پروکسی ...")
-        stations = await asyncio.to_thread(get_persian_radio_stations, 15, db.get_custom_radios())
-        if not stations:
-            return await reply("✕ ایستگاه فارسی فعالی پیدا نشد؛ می‌توانید از «رادیو خارجی» یا «سرچ رادیو» استفاده کنید.")
-        p.last_search[user_guid] = stations
-        return await reply(_format_radio_list_lines("🇮🇷 ایستگاه‌های فارسی زنده (بدون نیاز به پروکسی)", stations))
-
-    if t.startswith("تست رادیو"):
-        if not db.is_admin(user_guid):
-            return await reply("⛔️ این دستور فقط برای مالک و ادمین مجاز است.")
-        q_rad = t[len("تست رادیو"):].strip() or "1"
-        st = get_irib_station_by_id(int(q_rad), custom_stations=db.get_custom_radios()) if q_rad.isdigit() else None
-        if not st:
-            matches = match_irib_stations(q_rad, custom_stations=db.get_custom_radios(), max_results=1)
-            st = matches[0] if matches else None
-        if not st:
-            return await reply("⚠️ ایستگاهی با این شماره یا نام در لیست رادیو پیدا نشد.")
-        await reply(f"🧪 در حال تست اتصال بدون پروکسی برای «{st['title']}» ...")
-        res = await asyncio.to_thread(test_irib_station_connectivity, st, db.get_custom_radios())
-        lines = [
-            f"📻 نتیجه تست «{st['title']}»",
-            DIV,
-            f"◉ تعداد لینک‌های بررسی‌شده: {len(res['details'])} از {res['total_candidates']}",
-            f"◉ وضعیت اتصال: {'متصل بدون پروکسی ✅' if res['working_url'] else 'مسدود/ناموفق روی IP فعلی ✕'}",
-            DIV,
-        ]
-        lines.extend(res["details"] or ["هیچ لینک کاندیدایی پیدا نشد."])
-        return await reply("\n".join(lines))
-
-    if RE_ADD_RADIO.match(t):
-        if not db.is_admin(user_guid):
-            return await reply("⛔️ افزودن ایستگاه رادیویی فقط برای مالک و ادمین مجاز است.")
-        payload = RE_ADD_RADIO.sub("", t).strip()
-        if "|" in payload:
-            r_name, r_url = [x.strip() for x in payload.split("|", 1)]
-            r_url = re.sub(r"^https?://", lambda x: x.group(0).lower(), r_url, flags=re.I)
-        else:
-            r_url = extract_first_url(payload) or ""
-            r_name = re.sub(re.escape(r_url), "", payload, flags=re.I).strip(" -|:") if r_url else ""
-        if not r_name or not r_url or not r_url.startswith(("http://", "https://")):
-            return await reply("⚠️ فرمت صحیح:\nافزودن رادیو نام ایستگاه | https://stream-url")
-        db.add_custom_radio(r_name, r_url)
-        return await reply(f"✓ ایستگاه رادیویی «{r_name}» ذخیره شد.\n📻 برای پخش بنویسید: پخش رادیو {r_name}")
-
-    if RE_DEL_RADIO.match(t):
-        if not db.is_admin(user_guid):
-            return await reply("⛔️ حذف ایستگاه رادیویی فقط برای مالک و ادمین مجاز است.")
-        target = RE_DEL_RADIO.sub("", t).strip()
-        if not target:
-            return await reply("⚠️ نام یا شماره ایستگاه را بنویسید. نمونه: حذف رادیو 1")
-        removed = db.remove_custom_radio(target)
-        if removed:
-            return await reply(f"🗑 ایستگاه رادیویی «{removed}» حذف شد.")
-        return await reply("ℹ️ ایستگاه سفارشی با این نام یا شماره پیدا نشد.")
-
-    if RE_SEARCH_RADIO.match(t):
-        query = RE_SEARCH_RADIO.sub("", t).strip()
-        if not query:
-            return await reply("⚠️ نام ایستگاه یا ژانر را بعد از «سرچ رادیو» بنویسید. نمونه: سرچ رادیو جوان یا سرچ رادیو لوفای")
-        await reply(f"📻 در حال جست‌وجوی ایستگاه رادیویی برای «{query}» ...")
-        stations = await asyncio.to_thread(search_radio_stations, query, 10, db.get_custom_radios())
-        if not stations:
-            return await reply(f"✕ ایستگاه رادیویی برای «{query}» پیدا نشد.")
-        p.last_search[user_guid] = stations
-        return await reply(_format_radio_list_lines(f"📻 نتایج رادیو برای «{query}»", stations))
-
-    if t in ("پخش رادیو", "رادیو") and replied_msg:
-        rmsg = await fetch_replied_message(client, chat_guid, replied_msg)
-        rtext = ((rmsg or {}).get("text") or "").strip()
-        url = extract_first_url(rtext)
-        if not url:
-            return await reply("⚠️ پیام ریپلای‌شده لینک معتبر استریم رادیو ندارد.")
-        await reply("📻 در حال اتصال به استریم زنده رادیو ...")
-        await play_radio_stream(client, chat_guid, reply, url, title="رادیو زنده")
-        return
-
-    if RE_PLAY_RADIO.match(t):
-        query = RE_PLAY_RADIO.sub("", t).strip()
-        if not query:
-            stations = get_irib_radio_catalog(custom_stations=db.get_custom_radios(), category="all")
-            p.last_search[user_guid] = stations
-            return await reply(_format_irib_list_lines(stations, header="◄ لیست رادیو 〔 📻 〕"))
-        url = extract_first_url(query)
-        if url:
-            custom_title = query.replace(url, "").strip(" -|:") or "رادیو زنده"
-            await reply(f"📻 در حال اتصال به استریم زنده:\n🎙 {custom_title}")
-            await play_radio_stream(client, chat_guid, reply, url, title=custom_title)
-            return
-        if query.isdigit():
-            st = get_irib_station_by_id(int(query), custom_stations=db.get_custom_radios())
-            if st:
-                await reply(f"📻 در حال اتصال به ایستگاه {en_to_fa_digits(st['id'])}:\n🎙 {st['title']}")
-                if st.get("is_irib"):
-                    await play_irib_station(client, chat_guid, reply, st)
-                else:
-                    await play_radio_stream(
-                        client, chat_guid, reply, st["url"],
-                        title=st["title"], genre=st.get("genre") or "",
-                        country=st.get("country") or "", bitrate=st.get("bitrate") or 0,
-                    )
-                return
-            return await reply("⚠️ شماره ایستگاه معتبر نیست؛ عدد بین ۱ تا ۱۷ وارد کنید یا «لیست رادیو» را ببینید.")
-        # ابتدا تطبیق فوری با ۱۰۴ شبکه صداوسیما (بدون معطلی برای جست‌وجوی خارجی)
-        irib_matches = match_irib_stations(query, custom_stations=db.get_custom_radios(), max_results=3)
-        if irib_matches:
-            p.last_search[user_guid] = irib_matches
-            chosen = irib_matches[0]
-            await reply(f"📻 در حال اتصال به {chosen['title']} ...")
-            if chosen.get("is_irib"):
-                await play_irib_station(client, chat_guid, reply, chosen)
-            else:
-                await play_radio_stream(client, chat_guid, reply, chosen["url"], title=chosen["title"], genre=chosen.get("genre") or "")
-            return
-        await reply(f"📻 در حال جست‌وجو و اتصال به رادیو «{query}» ...")
-        try:
-            stations = await asyncio.wait_for(
-                asyncio.to_thread(search_radio_stations, query, 8, db.get_custom_radios()),
-                timeout=16,
-            )
-        except Exception as err:
-            return await reply(f"✕ خطا در جست‌وجوی رادیو: {err}")
-        if not stations:
-            return await reply(f"✕ ایستگاه رادیویی برای «{query}» پیدا نشد.")
-        p.last_search[user_guid] = stations
-        candidates = stations[:6]
-        for idx_c, st in enumerate(candidates):
-            is_last = idx_c == len(candidates) - 1
-            if st.get("is_irib"):
-                ok = await play_irib_station(client, chat_guid, reply, st, silent_errors=(not is_last))
-            else:
-                ok = await play_radio_stream(
-                    client, chat_guid, reply, st["url"],
-                    title=st["title"], genre=st.get("genre") or "",
-                    country=st.get("country") or "", bitrate=st.get("bitrate") or 0,
-                    silent_errors=(not is_last),
-                )
-            if ok:
-                return
-        return
-
-    # ---------- جست‌وجو ----------
-    if RE_SEARCH_CATALOG.match(t):
-        is_deezer = t.startswith(("سرچ دیزر ", "دیزر "))
-        query = RE_SEARCH_CATALOG.sub("", t).strip()
-        search_fn, src_label = (search_deezer_music, "Deezer") if is_deezer else (search_itunes_music, "iTunes")
-        if not query:
-            return await reply("⚠️ نام آهنگ را بعد از دستور بنویسید.")
-        results = await asyncio.to_thread(search_fn, query, 5)
-        if not results:
-            return await reply(f"✕ نتیجه‌ای در {src_label} برای «{query}» پیدا نشد.")
-
-        p.last_search[user_guid] = results
-        first = results[0]
-        lines = [f"🔎 نتایج {src_label} برای «{query}»", DIV]
-        lines.extend([f"{r['id']}. {r['title']}" for r in results])
-        lines.append(f"{DIV}\n⏳ در حال دانلود نتیجه ۱: {first['title']}")
-        await reply("\n".join(lines))
-        try:
-            track = await run_download_with_timeout(download_audio, first.get("title") or query)
-            await play_track_file(client, chat_guid, reply, track.get("file"), first.get("title") or track.get("title") or query, track.get("duration") or first.get("duration") or 0, source=src_label)
-        except Exception as e:
-            await reply(f"✕ خطا در دانلود ({src_label}): {e}")
-        return
-
-    if RE_SEARCH_GOOGLE.match(t):
-        query = RE_SEARCH_GOOGLE.sub("", t).strip()
-        if not query:
-            return await reply("⚠️ نام آهنگ را بعد از «سرچ گوگل» بنویسید.")
-        await reply(f"🌐 در حال جست‌وجو در گوگل برای «{query}» ...")
-        try:
-            results = await asyncio.to_thread(search_google_web_music, query, 5)
-            if not results:
-                return await reply(f"✕ نتیجه‌ای در گوگل برای «{query}» پیدا نشد.")
-            p.last_search[user_guid] = results
-            lines = [f"🌐 نتایج گوگل برای «{query}»", DIV]
-            for r in results:
-                dom = urllib.parse.urlparse(r.get("url") or "").netloc.replace("www.", "")
-                tag = f" ({dom})" if dom else ""
-                lines.append(f"{r['id']}. {r['title']}{tag}")
-            lines.append(f"{DIV}\n💡 برای دانلود و پخش، شماره نتیجه را ارسال کنید.")
-            await reply("\n".join(lines))
-        except Exception as e:
-            await reply(f"✕ خطا در سرچ گوگل: {e}")
-        return
-
-    if t.startswith("سرچ یوتیوب "):
-        query = t[len("سرچ یوتیوب "):].strip()
-        if not query:
-            return await reply("⚠️ نام آهنگ را بعد از «سرچ یوتیوب» بنویسید.")
-        await reply(f"🎬 در حال جست‌وجو در یوتیوب برای «{query}» ...")
-        results = await asyncio.to_thread(search_youtube_music, query, 5)
-        if not results:
-            return await reply(f"✕ نتیجه‌ای در یوتیوب برای «{query}» پیدا نشد.")
-        p.last_search[user_guid] = results
-        lines = [f"🎬 نتایج یوتیوب برای «{query}»", DIV]
-        for r in results:
-            dur = format_time(r.get("duration") or 0) if r.get("duration") else "--:--"
-            lines.append(f"{r['id']}. {r['title']} ({dur})")
-        lines.append(f"{DIV}\n💡 برای دانلود و پخش، شماره نتیجه را ارسال کنید.")
-        return await reply("\n".join(lines))
-
-    if t in ("صفحه بعد", "صفحه بعدی", "صفحه قبل", "صفحه قبلی") and user_guid in p.last_search_meta:
-        meta = p.last_search_meta[user_guid]
-        is_next = t in ("صفحه بعد", "صفحه بعدی")
-        new_page = (meta["page"] + 1) if is_next else max(1, meta["page"] - 1)
-        if not is_next and meta["page"] <= 1:
-            return await reply("ℹ️ هم‌اکنون در صفحه ۱ هستید.")
-        q = meta["query"]
-        is_8d_mode = meta["mode"] == "8d"
-        try:
-            if is_8d_mode:
-                results = await asyncio.to_thread(search_8d_music, q, 8, new_page)
-                header = f"🎧 نتایج 8D برای «{q}»"
-            else:
-                results = await asyncio.to_thread(search_parssource_music, q, 10, new_page)
-                header = f"🔎 نتایج جست‌وجو برای «{q}»"
-            if not results:
-                return await reply(f"ℹ️ نتیجه بیشتری در صفحه {new_page} برای «{q}» وجود ندارد.")
-            p.last_search[user_guid] = results
-            p.last_search_meta[user_guid] = {"mode": meta["mode"], "query": q, "page": new_page}
-            return await reply(_format_music_search_lines(header, results, page=new_page, is_8d=is_8d_mode))
-        except Exception as e:
-            return await reply(f"✕ خطا در دریافت صفحه {new_page}: {e}")
-
-    if RE_SEARCH_8D.match(t):
-        raw_q = RE_SEARCH_8D.sub("", t).strip()
-        query, page = _extract_query_and_page(raw_q)
-        if not query:
-            return await reply("⚠️ نام آهنگ را بعد از «سرچ هشت بعدی» یا «سرچ 8D» بنویسید.")
-        await reply(f"🎧 در حال جست‌وجوی هشت‌بعدی برای «{query}» ...")
-        try:
-            results = await asyncio.to_thread(search_8d_music, query, 8, page)
-            if not results:
-                return await reply(f"✕ نتیجه‌ای برای «{query}» پیدا نشد.")
-            p.last_search[user_guid] = results
-            p.last_search_meta[user_guid] = {"mode": "8d", "query": query, "page": page}
-            await reply(_format_music_search_lines(f"🎧 نتایج هشت‌بعدی (8D) برای «{query}»", results, page=page, is_8d=True))
-        except Exception as e:
-            await reply(f"✕ خطا در سرچ 8D: {e}")
-        return
-
-    if RE_SEARCH_GENERAL.match(t):
-        raw_q = RE_SEARCH_GENERAL.sub("", t).strip()
-        query, page = _extract_query_and_page(raw_q)
-        if not query:
-            return await reply("⚠️ نام آهنگ یا خواننده را بعد از «سرچ آهنگ» بنویسید.")
-        await reply(f"🔎 در حال جست‌وجوی «{query}» ...")
-        results = []
-        try:
-            results = await asyncio.to_thread(search_parssource_music, query, 10, page)
-        except Exception:
-            pass
-        if not results and page == 1 and not PARSSOURCE_ONLY:
-            try:
-                results = await asyncio.to_thread(search_gfw_music, query, 8)
+                body = e.read().decode("utf-8", errors="ignore")[:180]
             except Exception:
                 pass
-        if not results and page == 1 and not PARSSOURCE_ONLY:
-            results = await asyncio.to_thread(google_search_music, query, 8)
-        if not results:
-            return await reply(f"✕ آهنگی با نام «{query}» پیدا نشد.")
-        p.last_search[user_guid] = results
-        p.last_search_meta[user_guid] = {"mode": "general", "query": query, "page": page}
-        return await reply(_format_music_search_lines(f"🔎 نتایج جست‌وجو برای «{query}»", results, page=page, is_8d=False))
-
-    # ---------- انتخاب شماره نتیجه ----------
-    if t.isdigit() and user_guid in p.last_search:
-        num_val = int(t)
-        results = p.last_search[user_guid]
-        item = next((r for r in results if r.get("id") == num_val), None)
-        if item is None and 1 <= num_val <= len(results):
-            item = results[num_val - 1]
-        if item is not None:
-            if item.get("is_radio"):
-                await reply(f"📻 در حال اتصال به رادیو زنده:\n🎙 {item['title']}")
-            else:
-                await reply(f"⏳ در حال دانلود و پخش:\n🎼 {item['title']}")
-            try:
-                src_name = item.get("source") or "YouTube"
-                item_url = item.get("url") or ""
-                if item.get("is_radio"):
-                    if item.get("is_irib"):
-                        await play_irib_station(client, chat_guid, reply, item)
-                    elif item_url:
-                        await play_radio_stream(
-                            client, chat_guid, reply, item_url,
-                            title=item.get("title") or "رادیو زنده",
-                            genre=item.get("genre") or "",
-                            country=item.get("country") or "",
-                            bitrate=item.get("bitrate") or 0,
-                        )
-                    return
-                is_8d_item = bool(item.get("is_8d"))
-                if is_8d_item:
-                    term = (item_url or item.get("title")) if (src_name in ("Parssource smusic", "YouTube") or ".mp3" in item_url.lower()) else (item.get("title") or item_url)
-                    track = await run_download_with_timeout(
-                        download_8d_audio,
-                        term,
-                        None,
-                        item.get("title") or "",
-                        item.get("alt_urls") or [],
-                        item.get("page_url") or "",
-                    )
-                    display_title = item.get("title") or track.get("title") or term
-                    if "(8d)" not in display_title.lower():
-                        display_title = f"{display_title} (8D)"
-                    play_source = "8D Audio"
-                elif src_name == "Parssource smusic":
-                    track = None
-                    last_ps_err = None
-                    try:
-                        track = await run_download_with_timeout(download_parssource_item, item)
-                    except Exception as ps_err:
-                        last_ps_err = ps_err
-                        print(f"[Parssource Select Primary Failed] {item.get('title')}: {ps_err}", flush=True)
-                        # تلاش خودکار روی سایر سایت‌های منبعِ همین آهنگ در نتایج Parssource
-                        wanted_norm = _norm_answer(item.get("track_title") or item.get("title") or "")
-                        for alt_item in results:
-                            if alt_item is item or alt_item.get("source") != "Parssource smusic":
-                                continue
-                            alt_norm = _norm_answer(alt_item.get("track_title") or alt_item.get("title") or "")
-                            if wanted_norm and alt_norm and (wanted_norm in alt_norm or alt_norm in wanted_norm):
-                                try:
-                                    track = await run_download_with_timeout(download_parssource_item, alt_item, timeout=18)
-                                    break
-                                except Exception as alt_err:
-                                    last_ps_err = alt_err
-                    if track is None:
-                        if PARSSOURCE_ONLY:
-                            raise RuntimeError(f"دانلود از سرور سایت منبع Parssource ناموفق بود: {last_ps_err}")
-                        track = await run_download_with_timeout(
-                            lambda: download_audio(item.get("title") or item_url, skip_parssource=True)
-                        )
-                    display_title = item.get("title") or track.get("title") or "Music"
-                    play_source = track.get("source") or "Parssource smusic"
-                elif src_name.lower().startswith("google"):
-                    track = await run_download_with_timeout(download_from_google_result, item_url, item.get("title") or "", item.get("query") or "")
-                    display_title = track.get("title") or item.get("title") or item.get("query") or "Google"
-                    play_source = track.get("source") or "Google"
-                elif src_name == "YouTube" and item_url:
-                    track = await run_download_with_timeout(download_audio, item_url, None, item.get("title"))
-                    display_title = item.get("title") or track.get("title") or item_url
-                    play_source = track.get("source") or "YouTube"
-                elif item_url and ".mp3" in item_url.lower():
-                    track = await run_download_with_timeout(download_audio, item_url, None, item.get("title"))
-                    display_title = item.get("title") or track.get("title") or item_url
-                    play_source = track.get("source") or src_name
-                else:
-                    term = item.get("title") or item_url
-                    track = await run_download_with_timeout(download_audio, term)
-                    display_title = item.get("title") or track.get("title") or term
-                    play_source = track.get("source") or src_name
-                await play_track_file(client, chat_guid, reply, track.get("file"), display_title, track.get("duration") or item.get("duration") or 0, source=play_source)
-            except Exception as e:
-                await reply(f"✕ خطا در دانلود و پخش: {e}")
-        return
-
-    # ---------- تنظیم ارسال فایل آهنگ ----------
-    if t == "فایل آهنگ خاموش":
-        db.set_send_audio_enabled(chat_guid, False)
-        return await reply("🔇 ارسال فایل MP3 در این گروه غیرفعال شد.")
-    if t == "فایل آهنگ روشن":
-        db.set_send_audio_enabled(chat_guid, True)
-        return await reply("🔊 ارسال فایل MP3 در این گروه فعال شد.")
-
-    # ---------- پخش با ریپلای ----------
-    if t == "پخش" and replied_msg:
-        await reply("⏳ در حال بررسی پیام ریپلای‌شده ...")
-        try:
-            item = await _prepare_replied_track(client, chat_guid, replied_msg, reply)
-            return await play_track_file(client, chat_guid, reply, item["file"], item["title"], item["duration"], source=item["source"])
-        except Exception as e:
-            return await reply(f"✕ خطا در پخش ریپلای: {e}")
-
-    # ---------- پخش مستقیم اسپاتیفای ----------
-    if RE_PLAY_SPOTIFY.match(t):
-        query = RE_PLAY_SPOTIFY.sub("", t).strip()
-        if not query:
-            return await reply("⚠️ نام آهنگ یا لینک اسپاتیفای را بعد از دستور بنویسید.")
-        await reply(f"🎧 در حال دانلود مستقیم از اسپاتیفای:\n🎼 {query}")
-        try:
-            track = await run_download_with_timeout(download_spotify_audio, query)
-            await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or query, track.get("duration") or 0, source="Spotify")
-        except Exception as e:
-            await reply(f"✕ خطا در دانلود از اسپاتیفای: {e}")
-        return
-
-    # ---------- پخش مستقیم یوتیوب ----------
-    if RE_PLAY_YT.match(t):
-        query = RE_PLAY_YT.sub("", t).strip()
-        if not query:
-            return await reply("⚠️ نام آهنگ یا لینک یوتیوب را بعد از دستور بنویسید.")
-        url = extract_first_url(query)
-        if url and is_youtube_url(url):
-            yt_url, yt_title, yt_dur, fb_query = url, "YouTube", 0, None
-            await reply("🎬 در حال دانلود مستقیم از لینک یوتیوب ...")
-        else:
-            await reply(f"🎬 در حال جست‌وجو در یوتیوب برای «{query}» ...")
-            results = await asyncio.to_thread(search_youtube_music, query, 1)
-            if not results:
-                yt_url, yt_title, yt_dur, fb_query = query, query, 0, query
-                await reply(f"ℹ️ مورد مستقیمی در یوتیوب یافت نشد؛ دانلود از منبع جایگزین برای «{query}» ...")
-            else:
-                first = results[0]
-                yt_url, yt_title, yt_dur, fb_query = first.get("url"), first.get("title") or query, first.get("duration") or 0, query
-                await reply(f"✦ پیدا شد: {yt_title}\n⏳ در حال دانلود و پخش ...")
-        try:
-            track = await run_download_with_timeout(download_audio, yt_url, None, fb_query)
-            await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or yt_title, track.get("duration") or yt_dur, source=track.get("source") or "YouTube")
-        except Exception as e:
-            await reply(f"✕ خطا در دانلود از یوتیوب: {e}")
-        return
-
-    # ---------- پخش مستقیم گوگل ----------
-    if RE_PLAY_GOOGLE.match(t):
-        query = RE_PLAY_GOOGLE.sub("", t).strip()
-        if not query:
-            return await reply("⚠️ نام آهنگ یا لینک را بعد از «پخش گوگل» بنویسید.")
-        url = extract_first_url(query)
-        try:
-            if url:
-                await reply("🌐 در حال بررسی و استخراج مستقیم فایل صوتی ...")
-                track = await run_download_with_timeout(download_from_google_result, url, "", query)
-                title = track.get("title") or query
-            else:
-                await reply(f"🌐 در حال جست‌وجوی مستقیم در گوگل برای «{query}» ...")
-                results = await asyncio.to_thread(search_google_web_music, query, 5)
-                if not results:
-                    return await reply(f"✕ نتیجه‌ای در گوگل برای «{query}» پیدا نشد.")
-                p.last_search[user_guid] = results
-                first = results[0]
-                dom = urllib.parse.urlparse(first.get("url") or "").netloc.replace("www.", "")
-                tag = f" ({dom})" if dom else ""
-                await reply(f"✦ پیدا شد: {first['title']}{tag}\n⏳ در حال استخراج و دانلود مستقیم MP3 ...")
-                track = await run_download_with_timeout(download_first_from_google_results, results, query)
-                title = track.get("title") or first.get("title") or query
-            await play_track_file(client, chat_guid, reply, track.get("file"), title, track.get("duration") or 0, source=track.get("source") or "Google")
-        except Exception as e:
-            await reply(f"✕ خطا در پخش گوگل: {e}")
-        return
-
-    # ---------- پخش مستقیم 8D ----------
-    if RE_PLAY_8D.match(t):
-        query = RE_PLAY_8D.sub("", t).strip()
-        if not query:
-            return await reply("⚠️ نام آهنگ را بعد از «پخش 8D» بنویسید.")
-        await reply(f"🎧 در حال آماده‌سازی نسخه 8D برای «{query}» ...")
-        try:
-            track = await run_download_with_timeout(download_8d_audio, query)
-            await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or f"{query} (8D)", track.get("duration") or 0, source="8D Audio")
-        except Exception as e:
-            await reply(f"✕ خطا در پخش 8D: {e}")
-        return
-
-    # ---------- پخش لیست شخصی ----------
-    if t in ("پخش لیست 1", "پخش لیست 2", "پخش لیست 3"):
-        slot = t.split()[-1]
-        user_pl = db.data["playlists"].get(user_guid, {"1": [], "2": [], "3": []})
-        msg_ids = user_pl.get(slot) or []
-        if not msg_ids:
-            return await reply(f"ℹ️ لیست {slot} شما خالی است.")
-        await reply(f"📂 در حال آماده‌سازی لیست {slot} ({len(msg_ids)} مورد) ...")
-        loaded = 0
-        for saved_mid in msg_ids[:15]:
-            try:
-                item = await _prepare_replied_track(client, chat_guid, saved_mid, reply)
-                if loaded == 0:
-                    await play_track_file(client, chat_guid, reply, item["file"], item["title"], item["duration"], source=f"Playlist {slot}")
-                else:
-                    p.queue.append(item)
-                loaded += 1
-            except Exception:
+            raise RuntimeError(f"HTTP {e.code}: {body or e.reason}")
+        except (urllib.error.URLError, ssl.SSLError, TimeoutError, ConnectionError, OSError) as e:
+            last_err = e
+            err_low = str(e).lower()
+            if (not ssl_unverified) and any(k in err_low for k in ("certificate_verify_failed", "ssl", "cert")):
+                ssl_unverified = True
                 continue
-        if loaded == 0:
-            return await reply(f"✕ هیچ‌یک از آهنگ‌های لیست {slot} قابل دریافت نبود.")
-        if loaded > 1:
-            return await reply(f"✓ {loaded} آهنگ از لیست {slot} آماده شد (۱ در حال پخش، {loaded - 1} در صف).")
-        return
-
-    if t == "پخش تصادفی":
-        p.shuffle = not p.shuffle
-        if p.shuffle:
-            random.shuffle(p.queue)
-        return await reply(f"🔀 پخش تصادفی: {'روشن ✅' if p.shuffle else 'خاموش ❌'}")
-
-    # ---------- پخش عمومی (اولویت اول: Parssource smusic) ----------
-    if t.startswith("پخش "):
-        query = re.sub(r"^(?:آهنگ|اهنگ|موزیک|موسیقی)\s+", "", t[4:].strip(), flags=re.I).strip()
-        if not query:
-            return await reply("⚠️ نام آهنگ یا لینک را بعد از «پخش» بنویسید.")
-        try:
-            url = extract_first_url(query)
-            if url and is_spotify_url(url):
-                await reply("🎧 در حال دانلود مستقیم از اسپاتیفای ...")
-                track = await run_download_with_timeout(download_spotify_audio, url)
-                await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "Spotify", track.get("duration") or 0, source="Spotify")
-            elif url and is_youtube_url(url):
-                await reply("🎬 در حال دانلود مستقیم از یوتیوب ...")
-                track = await run_download_with_timeout(download_audio, url)
-                await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "YouTube", track.get("duration") or 0, source=track.get("source") or "YouTube")
+            if attempt < max_tries:
+                time.sleep(0.6)
             else:
-                await reply(f"⏳ در حال جست‌وجو و دانلود: «{query}»")
-                track = await run_download_with_timeout(download_audio, query)
-                await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or query, track.get("duration") or 0, source=track.get("source") or "Music")
-        except Exception as e:
-            await reply(f"✕ خطا در دانلود و پخش: {e}")
-        return
-
-    if t == "موزیک رندوم":
-        q = random.choice(["محسن چاوشی", "شادمهر عقیلی", "حامیم", "آرون افشار", "موزیک پاپ جدید ایرانی"])
-        await reply(f"🎲 انتخاب تصادفی: «{q}»\n⏳ در حال دانلود و پخش ...")
-        try:
-            track = await run_download_with_timeout(download_audio, q)
-            await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or q, track.get("duration") or 0, source=track.get("source") or "Random")
-        except Exception as e:
-            await reply(f"✕ خطا در پخش تصادفی: {e}")
-        return
-
-    # ---------- کنترل پخش ----------
-    if t == "مکث":
-        if not p.current:
-            return await reply("ℹ️ در حال حاضر آهنگی پخش نمی‌شود.")
-        state = ACTIVE_TASKS.get(chat_guid)
-        if state and not p.paused:
-            state["accumulated"] = get_current_elapsed(chat_guid)
-            state["last_tick"] = time.monotonic()
-        p.paused = True
-        await _try_vc_method(p.vc_conn, ("pause", "mute"))
-        return await reply("⏸ پخش به حالت مکث درآمد.")
-    if t == "ادامه":
-        if not p.current:
-            return await reply("ℹ️ در حال حاضر آهنگی برای ادامه وجود ندارد.")
-        state = ACTIVE_TASKS.get(chat_guid)
-        if state:
-            state["last_tick"] = time.monotonic()
-        p.paused = False
-        await _try_vc_method(p.vc_conn, ("resume", "unmute", "play"))
-        return await reply("▶️ پخش ادامه یافت.")
-    if t in ("توقف", "اتمام", "استپ", "قطع", "/stop"):
-        stopped = await stop_playback(chat_guid, record_history=True)
-        return await reply("⏹ پخش متوقف شد." if stopped else "ℹ️ در حال حاضر آهنگی پخش نمی‌شود.")
-    if t == "بعدی":
-        if not p.queue:
-            return await reply("ℹ️ صف پخش خالی است.")
-        idx = random.randrange(len(p.queue)) if p.shuffle else 0
-        nxt = p.queue.pop(idx)
-        if nxt.get("file") and os.path.exists(nxt["file"]):
-            return await play_track_file(client, chat_guid, reply, nxt["file"], nxt.get("title") or "بعدی", nxt.get("duration") or 0, source=nxt.get("source") or "Queue")
-        p.current = nxt
-        return await reply(f"⏭ آهنگ بعدی: {nxt['title']}")
-    if t == "قبلی":
-        if not p.history:
-            return await reply("ℹ️ تاریخچه پخش خالی است.")
-        prev_t = p.history.pop()
-        if prev_t.get("file") and os.path.exists(prev_t["file"]):
-            return await play_track_file(client, chat_guid, reply, prev_t["file"], prev_t.get("title") or "قبلی", prev_t.get("duration") or 0, source=prev_t.get("source") or "History", record_history=False)
-        p.current = prev_t
-        return await reply(f"⏮ برگشت به: {prev_t['title']}")
-    if t == "از اول":
-        if p.current and p.current.get("is_radio"):
-            return await reply("📻 پخش زنده رادیو قابلیت برگشت به ابتدا ندارد.")
-        if p.current and chat_guid in ACTIVE_TASKS:
-            await reply("🔄 در حال پخش مجدد از ابتدا ...")
-            await restart_with_effects(client, chat_guid, reply, explicit_seek=0)
-            return
-        p.position = 0.0
-        return await reply("🔄 موقعیت پخش به ابتدا بازگشت.")
-    if t.startswith(("جلو ", "عقب ")):
-        if p.current and p.current.get("is_radio"):
-            return await reply("📻 در پخش زنده رادیو امکان جلو یا عقب بردن زمان وجود ندارد.")
-        nums = RE_DIGITS.findall(t)
-        sec = int(nums[0]) if nums else 10
-        cur_pos = int(get_current_elapsed(chat_guid))
-        dur = int((p.current or {}).get("duration") or 0)
-        new_pos = (cur_pos + sec) if t.startswith("جلو ") else max(0, cur_pos - sec)
-        if dur > 1:
-            new_pos = min(new_pos, dur - 1)
-        if p.current and chat_guid in ACTIVE_TASKS:
-            await reply(f"{'⏩' if t.startswith('جلو ') else '⏪'} جابه‌جایی به {format_time(new_pos)} ...")
-            await restart_with_effects(client, chat_guid, reply, explicit_seek=new_pos)
-            return
-        p.position = float(new_pos)
-        return await reply(f"✓ زمان پخش روی {format_time(new_pos)} تنظیم شد.")
-    if t == "صف پخش":
-        if not p.queue:
-            return await reply("ℹ️ صف پخش خالی است.")
-        items = "\n".join(f"{i + 1}. {x['title']}" for i, x in enumerate(p.queue))
-        return await reply(f"📜 صف پخش ({len(p.queue)})\n{DIV}\n{items}")
-    if t == "تاریخچه پخش":
-        if not p.history:
-            return await reply("ℹ️ تاریخچه پخش خالی است.")
-        items = "\n".join(f"{i + 1}. {x['title']}" for i, x in enumerate(p.history[-10:]))
-        return await reply(f"🕒 تاریخچه پخش\n{DIV}\n{items}")
-    if t.startswith("حذف از صف "):
-        nums = RE_DIGITS.findall(t)
-        if nums and 0 <= int(nums[0]) - 1 < len(p.queue):
-            rem = p.queue.pop(int(nums[0]) - 1)
-            return await reply(f"🗑 از صف حذف شد: {rem['title']}")
-        return await reply("⚠️ شماره واردشده در صف معتبر نیست.")
-    if t == "پاک کردن صف":
-        p.queue.clear()
-        return await reply("🧹 صف پخش پاک‌سازی شد.")
-    if t == "تکرار آهنگ":
-        p.repeat = "track"
-        return await reply("🔂 تکرار تک‌آهنگ فعال شد.")
-    if t == "تکرار لیست":
-        p.repeat = "list"
-        return await reply("🔁 تکرار لیست فعال شد.")
-    if t == "لغو تکرار":
-        p.repeat = "off"
-        return await reply("✓ حالت تکرار خاموش شد.")
-
-    # ---------- اکولایزر و تنظیمات صدا ----------
-    if t.startswith("ولوم "):
-        nums = RE_DIGITS.findall(t)
-        if nums:
-            p.volume = max(1, min(200, int(nums[0])))
-            if p.current and chat_guid in ACTIVE_TASKS:
-                await reply(f"🔊 اعمال ولوم {p.volume}% ...")
-                await restart_with_effects(client, chat_guid, reply)
-                return
-            return await reply(f"🔊 ولوم روی {p.volume}% تنظیم شد.")
-    if t.startswith("سرعت "):
-        if p.current and p.current.get("is_radio"):
-            return await reply("📻 تغییر سرعت روی پخش زنده رادیو پشتیبانی نمی‌شود (ولوم، بیس و تریبل فعال‌اند).")
-        nums = RE_FLOAT.findall(t)
-        if nums:
-            p.speed = round(max(0.5, min(5.0, float(nums[0]))), 2)
-            if p.current and chat_guid in ACTIVE_TASKS:
-                await reply(f"⏩ اعمال سرعت {p.speed}x ...")
-                await restart_with_effects(client, chat_guid, reply)
-                return
-            return await reply(f"⏩ سرعت پخش روی {p.speed}x تنظیم شد.")
-    if t.startswith("بیس "):
-        nums = RE_DIGITS.findall(t)
-        if nums:
-            p.bass = max(0, min(100, int(nums[0])))
-            if p.current and chat_guid in ACTIVE_TASKS:
-                await reply(f"🥁 اعمال بیس {p.bass}% ...")
-                await restart_with_effects(client, chat_guid, reply)
-                return
-            return await reply(f"🥁 بیس روی {p.bass}% تنظیم شد.")
-    if RE_TREBLE.match(t):
-        nums = RE_DIGITS.findall(t)
-        if not nums:
-            return await reply(f"✨ تریبل فعلی: {p.treble}%\n💡 نمونه: تریبل 50 (بین 0 تا 100)")
-        p.treble = max(0, min(100, int(nums[0])))
-        if p.current and chat_guid in ACTIVE_TASKS:
-            await reply(f"✨ اعمال تریبل {p.treble}% ...")
-            await restart_with_effects(client, chat_guid, reply)
-            return
-        return await reply(f"✨ تریبل روی {p.treble}% تنظیم شد.")
-    if t.startswith("کیفیت "):
-        nums = RE_DIGITS.findall(t)
-        if nums:
-            q = int(nums[0])
-            if q not in (128, 192, 256, 320):
-                return await reply("⚠️ کیفیت مجاز فقط 128، 192، 256 یا 320 است.")
-            p.quality = q
-            if p.current and chat_guid in ACTIVE_TASKS:
-                await reply(f"🎧 اعمال کیفیت {p.quality}kbps ...")
-                await restart_with_effects(client, chat_guid, reply)
-                return
-            return await reply(f"🎧 کیفیت خروجی روی {p.quality}kbps تنظیم شد.")
-    if t == "ریست صدا":
-        p.volume, p.speed, p.bass, p.treble, p.quality = 100, 1.0, 0, 0, 320
-        if p.current and chat_guid in ACTIVE_TASKS:
-            await reply("♻️ تنظیمات اکولایزر ریست و اعمال شد.")
-            await restart_with_effects(client, chat_guid, reply)
-            return
-        return await reply("♻️ تنظیمات اکولایزر به حالت استاندارد (320kbps) بازگشت.")
-
-    # ---------- لیست شخصی ----------
-    if t in ("لیست 1", "لیست 2", "لیست 3") and replied_msg:
-        slot = t.split()[1]
-        slot_list = db.data["playlists"].setdefault(user_guid, {"1": [], "2": [], "3": []})[slot]
-        if str(replied_msg) not in slot_list:
-            slot_list.append(str(replied_msg))
-            db.save()
-        return await reply(f"✓ با موفقیت به لیست {slot} اضافه شد. (تعداد: {len(slot_list)})")
-    if t == "نمایش لیست":
-        user_pl = db.data["playlists"].get(user_guid, {"1": [], "2": [], "3": []})
-        msg = "\n".join(f"◉ لیست {k}: {len(v)} آهنگ" for k, v in user_pl.items())
-        return await reply(f"📂 لیست‌های شخصی شما\n{DIV}\n{msg}\n{DIV}\n💡 برای پخش بنویسید: پخش لیست 1")
-    if t.startswith("پاک لیست "):
-        slot = t.split()[-1]
-        if slot in ("1", "2", "3"):
-            db.data["playlists"].setdefault(user_guid, {"1": [], "2": [], "3": []})[slot] = []
-            db.save()
-            return await reply(f"🗑 لیست {slot} پاک‌سازی شد.")
-
-    # ---------- مسابقه حدس خواننده / آهنگ ----------
-    if t.startswith("شروع مسابقه"):
-        nums = RE_DIGITS.findall(t)
-        rounds = max(1, min(10, int(nums[0]))) if nums else 5
-        p.game = {
-            "active": True,
-            "rounds_left": rounds,
-            "round_num": 1,
-            "total_rounds": rounds,
-            "answer": None,
-            "hint": None,
-            "used": [],
-        }
-        picked = _pick_next_game_song(p)
-        return await reply(
-            f"🏆 مسابقه حدس خواننده ({rounds} راند) آغاز شد!\n"
-            f"✨ هر پاسخ صحیح: +۳ امتیاز\n"
-            f"{DIV}\n"
-            f"🎯 راند ۱ از {rounds}\n"
-            f"💡 راهنمایی: {picked['hint']}"
-        )
-    if t == "راهنمایی" and p.game["active"]:
-        ans = p.game.get("answer") or ""
-        masked = f"تعداد حروف: {len(ans.replace(' ', ''))}" if ans else ""
-        return await reply(f"💡 راهنمایی: {p.game['hint']}\n{masked}".strip())
-    if t == "امتیاز مسابقه":
-        scores = sorted(db.data["game_scores"].items(), key=lambda x: x[1], reverse=True)
-        msg = "\n".join(f"{i + 1}. {k} — {v} امتیاز" for i, (k, v) in enumerate(scores[:10])) or "هنوز امتیازی ثبت نشده است."
-        return await reply(f"🏅 جدول امتیازات\n{DIV}\n{msg}")
-    if t == "پایان مسابقه":
-        p.game["active"] = False
-        return await reply("🏁 مسابقه به پایان رسید.")
-    if p.game["active"] and p.game["answer"] and _norm_answer(p.game["answer"]) in _norm_answer(t):
-        db.data["game_scores"][user_guid] = db.data["game_scores"].get(user_guid, 0) + 3
-        db.save()
-        solved_ans = p.game["answer"]
-        p.game["rounds_left"] -= 1
-        if p.game["rounds_left"] <= 0:
-            p.game["active"] = False
-            return await reply(f"🎉 پاسخ صحیح («{solved_ans}»)! +۳ امتیاز ثبت شد.\n🏁 تمام راندهای مسابقه به پایان رسید.")
-        p.game["round_num"] += 1
-        nxt_song = _pick_next_game_song(p)
-        return await reply(
-            f"🎉 پاسخ صحیح («{solved_ans}»)! +۳ امتیاز ثبت شد.\n"
-            f"{DIV}\n"
-            f"🎯 راند {p.game['round_num']} از {p.game['total_rounds']}\n"
-            f"💡 راهنمایی: {nxt_song['hint']}"
-        )
-
-    # ---------- ویس‌چت ----------
-    if t == "کال":
-        try:
-            res = await client.create_group_voice_chat(chat_guid)
-            vc_id = extract_voice_chat_id(res)
-            p.voice_chat_id = vc_id
-            return await reply(f"🎤 ویس‌چت گروه ایجاد شد.\n🆔 شناسه: {vc_id}")
-        except Exception as e:
-            return await reply(f"✕ خطا در ایجاد ویس‌چت: {e}")
-
-    if t in ("جوین", "جوین کال"):
-        try:
-            vc_id = p.voice_chat_id or extract_voice_chat_id(await client.get_group_info(chat_guid))
-            p.voice_chat_id = vc_id
-            if not vc_id:
-                return await reply("⚠️ ویس‌چت فعالی یافت نشد؛ ابتدا دستور «کال» را ارسال کنید.")
-            if p.current and p.current.get("file") and os.path.exists(p.current["file"]):
-                p.vc_conn = await asyncio.wait_for(
-                    client.voice_chat_player(chat_guid, Path(p.current["file"])),
-                    timeout=20,
-                )
-                return await reply("✓ اتصال به ویس‌چت برقرار و پخش آغاز شد.")
-            return await reply("ℹ️ ویس‌چت آماده است؛ برای شروع پخش بنویسید: پخش + نام آهنگ")
-        except Exception as e:
-            return await reply(f"✕ خطا در اتصال به ویس‌چت: {e}")
-
-    if t in ("خروج", "خروج از کال", "لفت کال"):
-        try:
-            await stop_playback(chat_guid)
-            vc_id = p.voice_chat_id or extract_voice_chat_id(await client.get_group_info(chat_guid))
-            if vc_id:
-                await client.leave_group_voice_chat(chat_guid, vc_id)
-                p.voice_chat_id = None
-                return await reply("👋 ربات از ویس‌چت خارج شد.")
-            return await reply("⏹ پخش متوقف شد (ویس‌چت فعالی برای خروج ثبت نشده بود).")
-        except Exception as e:
-            return await reply(f"✕ خطا در خروج از ویس‌چت: {e}")
-
-    if t in ("قطع کال", "لغو کال"):
-        try:
-            await stop_playback(chat_guid)
-            vc_id = p.voice_chat_id or extract_voice_chat_id(await client.get_group_info(chat_guid))
-            if not vc_id:
-                return await reply("ℹ️ ویس‌چت فعالی یافت نشد.")
-            await client.discard_voice_chat(chat_guid, vc_id)
-            p.voice_chat_id = None
-            return await reply("🛑 ویس‌چت گروه بسته شد.")
-        except Exception as e:
-            return await reply(f"✕ خطا در بستن ویس‌چت: {e}")
-
-    if t in ("میوت همه", "آنمیوت همه"):
-        return await reply(f"🎤 دستور «{t}» ثبت شد.")
-
-    # ---------- مدیریت (مالک و ادمین) ----------
-    if t == "تغییر وضعیت" and db.is_admin(user_guid):
-        db.data["active"] = not db.data["active"]
-        db.save()
-        return await reply(f"⚙️ وضعیت ربات: {'فعال 🟢' if db.data['active'] else 'غیرفعال 🔴'}")
-    if t in ("فعال", "روشن") and is_owner(user_guid):
-        db.data["active"] = True
-        db.save()
-        return await reply("✓ ربات روشن و فعال شد 🟢")
-    if t in ("غیرفعال", "خاموش") and is_owner(user_guid):
-        db.data["active"] = False
-        db.save()
-        return await reply("✓ ربات خاموش شد 🔴")
-    if t == "تنظیم تارگت" and is_owner(user_guid):
-        db.data["target_group"] = chat_guid
-        db.save()
-        return await reply("🎯 این گروه به‌عنوان گروه هدف (تارگت) ثبت شد.")
-    if t == "حذف تارگت" and is_owner(user_guid):
-        db.data["target_group"] = None
-        db.save()
-        return await reply("✓ تارگت گروه پاک شد (حالت خودکار فعال است).")
-    if t == "تارگت من" and is_owner(user_guid):
-        eff_target = db.data.get("target_group") or os.getenv("TARGET_GROUP_GUID", "").strip() or "تنظیم نشده"
-        return await reply(f"🎯 تارگت فعلی:\n{eff_target}")
-    if t == "ادمین" and is_owner(user_guid):
-        target = await get_replied_user_guid(client, chat_guid, replied_msg)
-        if not target:
-            return await reply("⚠️ روی پیام کاربر ریپلای کنید و بنویسید: ادمین")
-        if any(str(a).lower() == str(target).lower() for a in db.data["admins"]):
-            return await reply("ℹ️ این کاربر از قبل ادمین است.")
-        db.data["admins"].append(target)
-        db.save()
-        return await reply(f"🛡 کاربر به لیست ادمین‌ها اضافه شد:\n{target}")
-    if t == "لغو ادمین" and is_owner(user_guid):
-        target = await get_replied_user_guid(client, chat_guid, replied_msg)
-        if not target:
-            return await reply("⚠️ روی پیام کاربر ریپلای کنید و بنویسید: لغو ادمین")
-        before = len(db.data["admins"])
-        db.data["admins"] = [a for a in db.data["admins"] if str(a).lower() != str(target).lower()]
-        db.save()
-        return await reply(f"✓ دسترسی ادمین لغو شد:\n{target}" if len(db.data["admins"]) < before else "ℹ️ این کاربر در لیست ادمین‌ها نبود.")
-    if t == "لیست ادمین" and db.is_admin(user_guid):
-        admins = "\n".join(f"• {a}" for a in db.data["admins"]) or "خالی"
-        return await reply(f"🛡 لیست ادمین‌ها\n{DIV}\n{admins}")
-    if t == "ویژه" and is_owner(user_guid):
-        target = await get_replied_user_guid(client, chat_guid, replied_msg)
-        if not target:
-            return await reply("⚠️ روی پیام کاربر ریپلای کنید و بنویسید: ویژه")
-        if any(str(v).lower() == str(target).lower() for v in db.data["vips"]):
-            return await reply("ℹ️ این کاربر از قبل ویژه است.")
-        db.data["vips"].append(target)
-        db.save()
-        return await reply(f"⭐ کاربر به لیست ویژه اضافه شد:\n{target}")
-    if t == "حذف ویژه" and is_owner(user_guid):
-        target = await get_replied_user_guid(client, chat_guid, replied_msg)
-        if not target:
-            return await reply("⚠️ روی پیام کاربر ریپلای کنید و بنویسید: حذف ویژه")
-        before = len(db.data["vips"])
-        db.data["vips"] = [v for v in db.data["vips"] if str(v).lower() != str(target).lower()]
-        db.save()
-        return await reply(f"✓ کاربر از لیست ویژه حذف شد:\n{target}" if len(db.data["vips"]) < before else "ℹ️ این کاربر در لیست ویژه نبود.")
-    if t == "لیست ویژه" and is_owner(user_guid):
-        vips = "\n".join(f"• {v}" for v in db.data["vips"]) or "خالی"
-        return await reply(f"⭐ لیست کاربران ویژه\n{DIV}\n{vips}")
-    if t == "انتقال مالکیت" and is_owner(user_guid):
-        target = await get_replied_user_guid(client, chat_guid, replied_msg)
-        if not target:
-            return await reply("⚠️ روی پیام کاربر ریپلای کنید و بنویسید: انتقال مالکیت")
-        db.data["pending_owner"] = target
-        db.save()
-        return await reply(f"👑 درخواست انتقال مالکیت ثبت شد برای:\n{target}\n\nبرای نهایی‌سازی بنویسید: تایید انتقال")
-    if t == "تایید انتقال" and is_owner(user_guid):
-        pending = db.data.get("pending_owner")
-        if not pending:
-            return await reply("ℹ️ درخواست انتقال مالکیتی ثبت نشده است.")
-        db.data["owner_guid"] = pending
-        db.data["pending_owner"] = None
-        db.save()
-        return await reply(f"👑 مالکیت با موفقیت منتقل شد به:\n{pending}")
-    if t == "ویس روشن" and is_owner(user_guid):
-        db.data["owner_voice"]["enabled"] = True
-        db.save()
-        return await reply("✓ ویس مالک روشن شد.")
-    if t == "ویس خاموش" and is_owner(user_guid):
-        db.data["owner_voice"]["enabled"] = False
-        db.save()
-        return await reply("✓ ویس مالک خاموش شد.")
+                break
+    raise last_err or RuntimeError(f"خطا در اتصال به {safe_url}")
 
 
-# ==================== مدیریت سشن ماندگار روی Railway و اجرای اصلی ====================
-def resolve_session_name(raw_name=None):
-    """مدیریت هوشمند مسیر سشن روبیکا برای Railway (Volume روی /data + پشتیبانی از Base64 در Variables)."""
-    name = (raw_name or os.getenv("SESSION_NAME", "music_bot")).strip() or "music_bot"
-    session_dir = os.getenv("SESSION_DIR", "").strip()
-    if not session_dir and "/" not in name and "\\" not in name:
-        if os.path.isdir("/data") and os.access("/data", os.W_OK):
-            session_dir = "/data"
+def _looks_like_html(chunk_bytes):
+    head = (chunk_bytes or b"").lstrip()[:64].lower()
+    return head.startswith((b"<!doctype html", b"<html", b"<head", b"<body", b"<?xml"))
 
-    target_base = os.path.join(session_dir, name) if session_dir else name
-    parent = os.path.dirname(os.path.abspath(target_base))
+
+def _download_binary(url, dest_path, headers=None, timeout=15, retries=1, max_total_seconds=35, max_bytes=120 * 1024 * 1024, proxy_url=""):
+    """دانلود اتمیک فایل باینری با کدگذاری امن لینک فارسی/فاصله، پشتیبانی SSL سایت‌های ایرانی و رد HTML."""
+    req_headers = {
+        "User-Agent": UA_DESKTOP,
+        "Accept": "audio/mpeg, audio/*;q=0.9, */*;q=0.8",
+        "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
+        "Connection": "close",
+    }
+    if headers:
+        for hk, hv in headers.items():
+            if hv:
+                req_headers[hk] = _sanitize_http_url(hv) if hk.lower() == "referer" else hv
+    clean_url = _sanitize_http_url(url)
+    parent = os.path.dirname(os.path.abspath(dest_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
+    part_path = f"{dest_path}.{os.getpid()}.{threading.get_ident() % 100000}.part"
+    last_err = None
+    ssl_unverified = False
 
-    # ۱) بازیابی خودکار سشن از متغیر محیطی RUBIKA_SESSION_B64 (برای دیپلوی بدون نیاز به لاگین تعاملی)
-    b64_val = (os.getenv("RUBIKA_SESSION_B64") or os.getenv("SESSION_B64") or "").strip()
-    if b64_val:
+    for attempt in range(1, max(1, retries) + 2):
+        req = urllib.request.Request(clean_url, headers=req_headers)
+        started = time.monotonic()
+        total_written = 0
+        ctx = ssl._create_unverified_context() if ssl_unverified else None
         try:
-            raw_bytes = base64.b64decode(b64_val)
-            ext = os.getenv("RUBIKA_SESSION_EXT", "").strip()
-            if not ext:
-                ext = ".rbs" if raw_bytes.startswith(b"SQLite format 3") else ".rp"
-            if not ext.startswith("."):
-                ext = "." + ext
-            sess_file = target_base if target_base.endswith(ext) else (target_base + ext)
-            if not os.path.exists(sess_file) or os.path.getsize(sess_file) == 0:
-                with open(sess_file, "wb") as fp:
-                    fp.write(raw_bytes)
-                print(f"[Session] Restored session from env to {sess_file}", flush=True)
-        except Exception as exc:
-            print(f"[Session] Failed to decode RUBIKA_SESSION_B64: {exc}", flush=True)
-
-    # ۲) انتقال خودکار سشن موجود در پوشه پروژه به /data در اولین اجرا با Volume
-    if session_dir and os.path.abspath(session_dir) != os.path.abspath("."):
-        for ext in (".rbs", ".rp", ".session"):
-            local_cand = os.path.abspath(name + ext)
-            vol_cand = os.path.abspath(target_base + ext)
-            if os.path.isfile(local_cand) and not os.path.exists(vol_cand):
-                try:
-                    shutil.copy2(local_cand, vol_cand)
-                    print(f"[Session] Migrated {local_cand} -> {vol_cand}", flush=True)
-                except OSError as exc:
-                    print(f"[Session] Migration skipped: {exc}", flush=True)
-
-    return target_base
-
-
-def _collect_active_keep_paths():
-    keep = []
-    for p in PLAYERS.values():
-        cur_f = (p.current or {}).get("file")
-        if cur_f:
-            keep.append(cur_f)
-        for q_item in p.queue:
-            if isinstance(q_item, dict) and q_item.get("file"):
-                keep.append(q_item["file"])
-    for st in ACTIVE_TASKS.values():
-        for cpath in (st.get("radio_cleanup") or ()):
-            if cpath:
-                keep.append(cpath)
-        if st.get("radio_prefetch_path"):
-            keep.append(st["radio_prefetch_path"])
-    return keep
+            with _open_url_smart(req, timeout=timeout, ctx=ctx, proxy_url=proxy_url) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in ctype or "application/xhtml" in ctype:
+                    raise RuntimeError("آدرس خروجی صفحه HTML برگرداند نه فایل صوتی.")
+                with open(part_path, "wb") as out_f:
+                    first_chunk = True
+                    while True:
+                        if max_total_seconds and (time.monotonic() - started) > max_total_seconds:
+                            raise TimeoutError(f"مهلت دانلود ({max_total_seconds}s) تمام شد.")
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        if first_chunk:
+                            first_chunk = False
+                            if _looks_like_html(chunk):
+                                raise RuntimeError("محتوای دانلودشده فایل صوتی معتبر نیست (HTML).")
+                        total_written += len(chunk)
+                        if max_bytes and total_written > max_bytes:
+                            raise RuntimeError("حجم فایل صوتی بیش از حد مجاز است.")
+                        out_f.write(chunk)
+            if os.path.exists(part_path) and os.path.getsize(part_path) > 1024:
+                os.replace(part_path, dest_path)
+                return True
+            _safe_remove(part_path)
+        except (urllib.error.URLError, ssl.SSLError, TimeoutError, ConnectionError, OSError, RuntimeError) as e:
+            _safe_remove(part_path)
+            last_err = e
+            err_low = str(e).lower()
+            if (not ssl_unverified) and any(k in err_low for k in ("certificate_verify_failed", "ssl", "cert")):
+                ssl_unverified = True
+                continue
+            if attempt < max(1, retries):
+                time.sleep(0.6)
+            else:
+                break
+    if last_err:
+        raise last_err
+    return False
 
 
-async def shutdown_all_playbacks():
-    """بستن امن تمام ویس‌چت‌ها، پراسس‌های رادیو و تسک‌های پس‌زمینه هنگام SIGTERM از Railway."""
-    chat_ids = list(set(list(ACTIVE_TASKS.keys()) + list(PLAYERS.keys())))
-    for cg in chat_ids:
+def _extract_media_url(obj):
+    if isinstance(obj, str) and obj.startswith(("http://", "https://")):
+        return obj
+    if isinstance(obj, dict):
+        for k in ("download_url", "audio_url", "mp3_url", "stream_url", "url", "link", "file", "download"):
+            val = obj.get(k)
+            if isinstance(val, str) and val.startswith(("http://", "https://")):
+                return val
+        for k in ("data", "result", "track", "audio", "item"):
+            val = obj.get(k)
+            if isinstance(val, (dict, list)):
+                found = _extract_media_url(val)
+                if found:
+                    return found
+    if isinstance(obj, list):
+        for item in obj:
+            found = _extract_media_url(item)
+            if found:
+                return found
+    return None
+
+
+def _run_with_hard_timeout(fn, timeout_sec=None):
+    """اجرای تابع با سقف زمانی واقعی در ThreadPool مشترک."""
+    if not timeout_sec or timeout_sec <= 0:
+        return fn()
+    fut = _HARD_TIMEOUT_POOL.submit(fn)
+    try:
+        return fut.result(timeout=float(timeout_sec))
+    except FuturesTimeoutError as exc:
+        fut.cancel()
+        raise TimeoutError(f"مهلت اجرا ({timeout_sec}s) تمام شد.") from exc
+
+
+_COOKIES_ENV_HASH = ""
+
+
+def _ensure_cookies_file():
+    """تأمین فایل کوکی یوتیوب از COOKIES_TXT_B64، COOKIES_TXT یا مسیر /data/cookies.txt."""
+    global _COOKIES_ENV_HASH, COOKIES_FILE
+    b64_cookies = (os.getenv("COOKIES_TXT_B64") or os.getenv("YOUTUBE_COOKIES_B64") or "").strip()
+    env_cookies = ""
+    if b64_cookies:
         try:
-            await asyncio.wait_for(stop_playback(cg, record_history=False), timeout=4)
+            env_cookies = base64.b64decode(b64_cookies).decode("utf-8", errors="ignore").strip()
+        except Exception as e:
+            print(f"[Cookies] Base64 decode failed: {e}", flush=True)
+    if not env_cookies:
+        env_cookies = (
+            os.getenv("COOKIES_TXT")
+            or os.getenv("YOUTUBE_COOKIES")
+            or os.getenv("COOKIES")
+            or ""
+        ).strip()
+        if "\\n" in env_cookies and "\n" not in env_cookies:
+            env_cookies = env_cookies.replace("\\n", "\n")
+
+    if env_cookies:
+        h = _stable_id(env_cookies, 16)
+        with _STATE_LOCK:
+            if _COOKIES_ENV_HASH != h or not (os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0):
+                parent = os.path.dirname(os.path.abspath(COOKIES_FILE))
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(COOKIES_FILE, "w", encoding="utf-8") as f:
+                    f.write(env_cookies + "\n")
+                _COOKIES_ENV_HASH = h
+        return
+
+    # fallback به فایل کوکی موجود در /data یا پوشه پروژه
+    if not (os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0):
+        for cand in ("/data/cookies.txt", "cookies.txt"):
+            if os.path.exists(cand) and os.path.getsize(cand) > 0:
+                COOKIES_FILE = cand
+                break
+
+
+def _get_configured_proxy():
+    """دریافت پروکسی خارجی و نادیده‌گرفتن پروکسی لوکال خراب wireproxy."""
+    proxy = (os.getenv("YT_PROXY") or os.getenv("WARP_PROXY") or "").strip()
+    if not proxy:
+        return ""
+    allow_local = os.getenv("ALLOW_LOCAL_WARP", "").strip().lower() in ("1", "true", "yes")
+    if not allow_local and any(h in proxy for h in ("127.0.0.1:40000", "127.0.0.1:40001", "localhost:40000", "localhost:40001")):
+        return ""
+    return proxy
+
+
+def _get_healthy_pot_url():
+    pot_url = os.getenv("POT_SERVER_URL", "").strip()
+    if not pot_url:
+        return ""
+    now = time.time()
+    with _STATE_LOCK:
+        if _POT_CHECK_CACHE["url"] == pot_url and _POT_CHECK_CACHE["exp"] > now:
+            return pot_url if _POT_CHECK_CACHE["ok"] else ""
+    ok = False
+    try:
+        with urllib.request.urlopen(urllib.request.Request(pot_url, headers={"User-Agent": UA_DESKTOP}), timeout=2):
+            ok = True
+    except urllib.error.HTTPError:
+        ok = True
+    except Exception:
+        ok = False
+    with _STATE_LOCK:
+        _POT_CHECK_CACHE.update({"url": pot_url, "ok": ok, "exp": now + 300})
+    return pot_url if ok else ""
+
+
+def _extract_yt_id(url):
+    m = _RE_YT_ID.search(str(url or ""))
+    return m.group(1) if m else None
+
+
+def _canonical_youtube_url(url):
+    vid_id = _extract_yt_id(url)
+    return (f"https://www.youtube.com/watch?v={vid_id}", vid_id) if vid_id else ((url or "").strip(), None)
+
+
+def _clean_music_query(title):
+    t = (title or "").strip()
+    if not t:
+        return ""
+    t = re.sub(
+        r"[\[\(][^\]\)]*(?:official|video|audio|lyric|lyrics|mv|hd|4k|8k|visualizer|clip|live|full|version|remaster|موزیک\s*ویدیو|آهنگ\s*جدید|کیفیت)[^\]\)]*[\]\)]",
+        " ",
+        t,
+        flags=re.I,
+    )
+    if "|" in t:
+        first_part = t.split("|", 1)[0].strip()
+        if len(first_part) >= 4:
+            t = first_part
+    t = re.sub(
+        r"\b(?:official\s+music\s+video|official\s+video|official\s+audio|music\s+video|lyrics|lyric\s+video|hd|4k|full\s+hd)\b",
+        " ",
+        t,
+        flags=re.I,
+    )
+    return _RE_MULTI_SPACE.sub(" ", t).strip(" -–—|:") or (title or "").strip()
+
+
+def _is_proxy_or_ssl_error(err_text):
+    low = str(err_text or "").lower()
+    return any(
+        k in low
+        for k in (
+            "unexpected_eof_while_reading", "sslerror", "proxyerror",
+            "unable to connect to proxy", "socks", "connection refused",
+            "connection reset", "timed out",
+        )
+    )
+
+
+def _run_ffmpeg_atomic(cmd_builder, dest_path, timeout=35):
+    """اجرای FFmpeg با نوشتن در فایل موقت و جایگزینی اتمیک + ثبت دقیق خطای stderr."""
+    parent = os.path.dirname(os.path.abspath(dest_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    base, ext = os.path.splitext(dest_path)
+    ext = ext or ".mp3"
+    tmp_out = f"{base}.{os.getpid()}.{threading.get_ident() % 100000}.tmp{ext}"
+    cmd = cmd_builder(tmp_out)
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=timeout)
+        if proc.returncode != 0:
+            err_lines = [ln.strip() for ln in (proc.stderr or "").splitlines() if ln.strip()]
+            msg = err_lines[-1][:200] if err_lines else f"FFmpeg exit code {proc.returncode}"
+            raise RuntimeError(f"خطای FFmpeg: {msg}")
+        if not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) <= 1024:
+            raise RuntimeError("FFmpeg خروجی صوتی معتبر تولید نکرد.")
+        os.replace(tmp_out, dest_path)
+        return dest_path
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"تبدیل FFmpeg پس از {timeout} ثانیه متوقف شد.") from exc
+    finally:
+        _safe_remove(tmp_out, keep_path=dest_path)
+
+
+def _is_ready_mp3(file_path):
+    """بررسی سریع سلامت فایل MP3 با ffprobe (برای حذف تبدیل تکراری و کاهش چشمگیر تاخیر شروع پخش)."""
+    if not file_path or not os.path.isfile(file_path) or os.path.getsize(file_path) <= 4096:
+        return False
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-select_streams", "a:0",
+            "-show_entries", "stream=codec_name,sample_rate,channels:format=duration",
+            "-of", "json",
+            str(file_path),
+        ]
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=5)
+        info = json.loads(out.decode("utf-8", errors="ignore") or "{}")
+        streams = info.get("streams") or []
+        dur = float((info.get("format") or {}).get("duration") or 0)
+        if not streams or dur <= 1.0:
+            return False
+        st = streams[0]
+        codec = str(st.get("codec_name") or "").lower()
+        sr = int(st.get("sample_rate") or 0)
+        ch = int(st.get("channels") or 0)
+        return codec == "mp3" and sr in (44100, 48000) and ch in (1, 2)
+    except Exception:
+        return False
+
+
+def convert_video_to_mp3(video_path, mp3_path=None, bitrate=None, force_reencode=False):
+    """تبدیل فوق‌سریع به MP3؛ فایل‌های MP3 سالم بدون Re-encode سنگین در کسری از ثانیه آماده می‌شوند."""
+    if not mp3_path:
+        base, _ = os.path.splitext(video_path)
+        mp3_path = f"{base}.mp3"
+
+    if FAST_MP3_PASSTHROUGH and not force_reencode and _is_ready_mp3(video_path):
+        parent = os.path.dirname(os.path.abspath(mp3_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if os.path.abspath(video_path) != os.path.abspath(mp3_path):
+            try:
+                os.replace(video_path, mp3_path)
+            except OSError:
+                shutil.copy2(video_path, mp3_path)
+        return mp3_path
+
+    br = str(bitrate or DEFAULT_AUDIO_BITRATE)
+
+    def _build(out_file):
+        return [
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS,
+            "-i", str(video_path), "-vn",
+            "-af", "aresample=48000:async=1:first_pts=0,highpass=f=25,alimiter=limit=0.95:attack=5:release=50",
+            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "2",
+            "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
+            str(out_file),
+        ]
+
+    return _run_ffmpeg_atomic(_build, mp3_path, timeout=40)
+
+
+def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
+    vol = max(1, min(200, float(volume))) / 100.0
+    spd = max(0.5, min(5.0, float(speed)))
+    bass_db = (max(0, min(100, float(bass))) / 100.0) * 15.0
+    treble_db = (max(0, min(100, float(treble))) / 100.0) * 15.0
+
+    filters = ["highpass=f=25", f"volume={vol:.3f}"]
+    if abs(spd - 1.0) > 1e-3:
+        rem = spd
+        while rem > 2.0:
+            filters.append("atempo=2.0")
+            rem /= 2.0
+        while rem < 0.5:
+            filters.append("atempo=0.5")
+            rem /= 0.5
+        filters.append(f"atempo={rem:.3f}")
+    if bass_db > 0:
+        filters.append(f"bass=g={bass_db:.1f}:f=95:w=0.6")
+    if treble_db > 0:
+        filters.append(f"treble=g={treble_db:.1f}:f=3200:w=0.6")
+    filters.extend(["aresample=48000:async=1:first_pts=0", "alimiter=limit=0.95:attack=5:release=50"])
+    return ",".join(filters)
+
+
+def build_radio_ffmpeg_filter(volume=100, bass=0, treble=0):
+    """فیلتر صدای استودیویی رادیو زنده (هم‌تراز با پخش آهنگ: 48kHz استریو، بدون کلیپینگ و خط‌وخش)."""
+    vol = (max(1, min(200, float(volume))) / 100.0) * 0.92
+    bass_db = (max(0, min(100, float(bass))) / 100.0) * 15.0
+    treble_db = (max(0, min(100, float(treble))) / 100.0) * 15.0
+
+    filters = ["aresample=48000:async=1:first_pts=0", "highpass=f=25", f"volume={vol:.3f}"]
+    if bass_db > 0:
+        filters.append(f"bass=g={bass_db:.1f}:f=95:w=0.6")
+    if treble_db > 0:
+        filters.append(f"treble=g={treble_db:.1f}:f=3200:w=0.6")
+    filters.append("alimiter=limit=0.90:attack=5:release=60")
+    return ",".join(filters)
+
+
+def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, treble=0, seek_sec=0, bitrate=None):
+    af = build_ffmpeg_filter(volume, speed, bass, treble)
+    br = str(bitrate or DEFAULT_AUDIO_BITRATE)
+
+    def _build(out_file):
+        cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS]
+        if seek_sec and seek_sec > 0:
+            cmd += ["-ss", str(seek_sec)]
+        cmd += [
+            "-i", str(input_file), "-vn", "-af", af,
+            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "2",
+            "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
+            str(out_file),
+        ]
+        return cmd
+
+    return _run_ffmpeg_atomic(_build, output_file, timeout=40)
+
+
+def apply_8d_ffmpeg(input_file, output_file=None, bitrate=None):
+    """ساخت افکت 8D استودیویی با چرخش سینوسی استریو، بازکردن فضا و ریورب ملایم."""
+    if not output_file:
+        base, _ = os.path.splitext(input_file)
+        output_file = f"{base}_8d.mp3"
+    br = str(bitrate or DEFAULT_AUDIO_BITRATE)
+
+    def _build(out_file):
+        return [
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS,
+            "-i", str(input_file), "-vn",
+            "-af", (
+                "highpass=f=25,apulsator=mode=sine:hz=0.125:amount=0.85,"
+                "extrastereo=m=1.35,aecho=0.8:0.88:35:0.22,"
+                "aresample=48000:async=1:first_pts=0,alimiter=limit=0.95:attack=5:release=50"
+            ),
+            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "2",
+            "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
+            str(out_file),
+        ]
+
+    return _run_ffmpeg_atomic(_build, output_file, timeout=45)
+
+
+# ==================== کاتالوگ سبک (Deezer / iTunes / GFw Music) ====================
+GFW_MUSIC_SEARCH_BASE = os.getenv("GFW_MUSIC_SEARCH_BASE", "https://api.gfwdev.ir/music/search").strip().rstrip("/")
+
+
+def _get_gfw_music_search_key():
+    return (os.getenv("GFW_MUSIC_SEARCH_API_KEY") or os.getenv("GFW_API_KEY") or "").strip()
+
+
+def search_deezer_music(query, max_results=5):
+    results = []
+    try:
+        url = f"https://api.deezer.com/search?q={urllib.parse.quote(query)}&limit={int(max_results)}"
+        data = _http_get_json(url, timeout=8, retries=1)
+        for item in (data.get("data") or [])[:max_results]:
+            title = (item.get("title") or "").strip()
+            artist = ((item.get("artist") or {}).get("name") or "").strip()
+            full_title = f"{artist} - {title}".strip(" -") if artist else (title or query)
+            link = item.get("link") or item.get("preview") or ""
+            if link:
+                results.append({
+                    "id": len(results) + 1, "title": full_title, "url": link,
+                    "duration": int(item.get("duration") or 0), "source": "Deezer",
+                })
+    except Exception as e:
+        print(f"[Deezer] {e}", flush=True)
+    return results
+
+
+def search_itunes_music(query, max_results=5):
+    results = []
+    try:
+        url = f"https://itunes.apple.com/search?term={urllib.parse.quote(query)}&entity=song&limit={int(max_results)}"
+        data = _http_get_json(url, timeout=8, retries=1)
+        for item in (data.get("results") or [])[:max_results]:
+            title = (item.get("trackName") or "").strip()
+            artist = (item.get("artistName") or "").strip()
+            full_title = f"{artist} - {title}".strip(" -") if artist else (title or query)
+            link = item.get("trackViewUrl") or item.get("previewUrl") or ""
+            if link:
+                results.append({
+                    "id": len(results) + 1, "title": full_title, "url": link,
+                    "duration": int((item.get("trackTimeMillis") or 0) / 1000), "source": "iTunes",
+                })
+    except Exception as e:
+        print(f"[iTunes] {e}", flush=True)
+    return results
+
+
+def search_gfw_music(query, max_results=5):
+    api_key = _get_gfw_music_search_key()
+    if not api_key:
+        return []
+    q_enc = urllib.parse.quote(query, safe="")
+    k_enc = urllib.parse.quote(api_key, safe="")
+    ep = f"{GFW_MUSIC_SEARCH_BASE}?q={q_enc}&apikey={k_enc}"
+    data = _http_get_json(ep, headers={"Authorization": f"Bearer {api_key}", "X-API-Key": api_key}, timeout=7, retries=1)
+
+    items = []
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        if isinstance(data.get("track"), dict):
+            items = [data["track"]]
+        else:
+            for k in ("results", "data", "items", "tracks", "songs", "result"):
+                v = data.get(k)
+                if isinstance(v, list):
+                    items = v
+                    break
+                if isinstance(v, dict):
+                    if isinstance(v.get("track"), dict):
+                        items = [v["track"]]
+                        break
+                    for kk in ("results", "items", "tracks", "songs"):
+                        if isinstance(v.get(kk), list):
+                            items = v[kk]
+                            break
+                    if items:
+                        break
+
+    results = []
+    for item in items[:max_results]:
+        if not isinstance(item, dict):
+            continue
+        title = (item.get("title") or item.get("name") or item.get("track") or "").strip()
+        artist = item.get("artist") or item.get("singer") or ""
+        if isinstance(artist, dict):
+            artist = artist.get("name") or ""
+        artist = str(artist).strip()
+        full_title = f"{artist} - {title}".strip(" -") if artist else (title or query)
+        link = (
+            item.get("url") or item.get("download_url") or item.get("audio_url")
+            or item.get("mp3_url") or item.get("link") or ""
+        )
+        if full_title and link:
+            results.append({
+                "id": len(results) + 1, "title": full_title, "url": link,
+                "duration": int(item.get("duration") or 0), "source": "GFw Music",
+            })
+    return results
+
+
+def download_via_gfw_music(query_or_url, out_path=None):
+    target = (query_or_url or "").strip()
+    if not target:
+        raise RuntimeError("نام آهنگ یا لینک خالی است.")
+    title, duration = target, 0
+    if target.startswith(("http://", "https://")) and "api.gfwdev.ir/music/download/" in target.lower():
+        dl_url = target
+    else:
+        results = search_gfw_music(target, max_results=1)
+        if not results:
+            raise RuntimeError(f"نتیجه‌ای برای «{target}» پیدا نشد.")
+        first = results[0]
+        dl_url = first.get("url") or ""
+        title = first.get("title") or target
+        duration = int(first.get("duration") or 0)
+
+    safe_id = _stable_id(dl_url)
+    raw_file = os.path.join(DOWNLOAD_DIR, f"gfw_m_{safe_id}.raw")
+    dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"gfw_m_{safe_id}_ready.mp3")
+    if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 10240:
+        dur = get_audio_duration(dest_mp3)
+        if dur > 0:
+            return {
+                "title": str(title), "file": dest_mp3, "url": dl_url,
+                "duration": duration or dur, "source": "GFw Music (Cache)",
+            }
+
+    try:
+        if _download_binary(dl_url, raw_file, timeout=10, retries=1, max_total_seconds=25):
+            mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+            cleanup_downloads(keep_paths=[mp3_path])
+            return {
+                "title": str(title), "file": mp3_path, "url": dl_url,
+                "duration": duration or get_audio_duration(mp3_path), "source": "GFw Music",
+            }
+    finally:
+        _safe_remove(raw_file, keep_path=dest_mp3)
+    raise RuntimeError("دانلود فایل صوتی ناموفق بود.")
+
+
+# ==================== جست‌وجو و دانلود مستقیم یوتیوب ====================
+def _search_youtube_html(query, max_results=5):
+    """جست‌وجوی مستقیم و فوق‌سریع روی خود یوتیوب با gzip و فیلتر ویدیو."""
+    headers = {
+        "User-Agent": UA_DESKTOP,
+        "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+        "Accept-Encoding": "gzip",
+        "Cookie": "CONSENT=YES+cb.20240101-01-p0.en+FX+111; SOCS=CAI",
+    }
+    url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(query)}&sp=EgIQAQ%3D%3D"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=6) as resp:
+        page_html = _read_http_text(resp)
+
+    results, seen = [], set()
+    m = _RE_YT_INITIAL_DATA.search(page_html)
+    if m:
+        try:
+            data = json.loads(m.group(1))
+            sections = (
+                data.get("contents", {})
+                .get("twoColumnSearchResultsRenderer", {})
+                .get("primaryContents", {})
+                .get("sectionListRenderer", {})
+                .get("contents", [])
+            )
+            for section in sections:
+                for item in section.get("itemSectionRenderer", {}).get("contents", []):
+                    vr = item.get("videoRenderer")
+                    if not vr:
+                        continue
+                    vid = vr.get("videoId")
+                    if not vid or vid in seen:
+                        continue
+                    seen.add(vid)
+                    runs = (vr.get("title") or {}).get("runs") or []
+                    title = "".join(r.get("text", "") for r in runs).strip() or query
+                    dur_text = ((vr.get("lengthText") or {}).get("simpleText") or "").strip()
+                    duration = 0
+                    for p in (int(x) for x in dur_text.split(":") if x.isdigit()):
+                        duration = duration * 60 + p
+                    results.append({
+                        "id": len(results) + 1, "title": title,
+                        "url": f"https://www.youtube.com/watch?v={vid}",
+                        "duration": duration, "source": "YouTube",
+                    })
+                    if len(results) >= max_results:
+                        return results
+        except Exception as e:
+            print(f"[YT HTML Parse] {e}", flush=True)
+
+    for vid in _RE_YT_VID_FALLBACK.findall(page_html):
+        if vid in seen:
+            continue
+        seen.add(vid)
+        results.append({
+            "id": len(results) + 1, "title": query,
+            "url": f"https://www.youtube.com/watch?v={vid}",
+            "duration": 0, "source": "YouTube",
+        })
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def _search_youtube_ytdlp_flat(query, max_results=5):
+    opts = {
+        "quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
+        "skip_download": True, "socket_timeout": 7, "retries": 1,
+        "extractor_args": {"youtube": {"player_client": ["android_vr", "ios"]}},
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"ytsearch{int(max_results)}:{query}", download=False)
+    results = []
+    for entry in (info or {}).get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        vid = entry.get("id") or _extract_yt_id(entry.get("url") or "")
+        if not vid or len(str(vid)) != 11:
+            continue
+        results.append({
+            "id": len(results) + 1,
+            "title": (entry.get("title") or query).strip(),
+            "url": f"https://www.youtube.com/watch?v={vid}",
+            "duration": int(entry.get("duration") or 0),
+            "source": "YouTube",
+        })
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def search_youtube_music(query, max_results=5):
+    """جست‌وجوی مستقیم در یوتیوب با کش ۱۰ دقیقه‌ای Thread-Safe."""
+    target = (query or "").strip()
+    if not target:
+        return []
+    key = (target.lower(), int(max_results))
+    cached = _cache_get(_YT_SEARCH_CACHE, key)
+    if cached is not None:
+        return [dict(x) for x in cached]
+
+    for label, fn in (("HTML", _search_youtube_html), ("yt-dlp", _search_youtube_ytdlp_flat)):
+        try:
+            res = fn(target, max_results=max_results)
+            if res:
+                _cache_set(_YT_SEARCH_CACHE, key, [dict(x) for x in res], ttl=600)
+                print(f"[YouTube Search OK via {label}] {len(res)} results", flush=True)
+                return res
+        except Exception as e:
+            print(f"[YouTube Search] {label} failed: {e}", flush=True)
+    return []
+
+
+def google_search_music(query, max_results=5):
+    """جست‌وجوی عمومی (Parssource smusic -> یوتیوب مستقیم -> GFw Music -> Deezer -> iTunes)."""
+    for fn in (search_parssource_music, search_youtube_music, search_gfw_music, search_deezer_music, search_itunes_music):
+        try:
+            res = fn(query, max_results=max_results)
+            if res:
+                return res
         except Exception:
             pass
-    for task in list(BG_TASKS):
-        if not task.done():
-            task.cancel()
-    if BG_TASKS:
-        await asyncio.gather(*list(BG_TASKS), return_exceptions=True)
-    with RADIO_RELAYS_LOCK:
-        tokens = list(RADIO_RELAYS.keys())
-    for tk in tokens:
-        unregister_radio_relay(tk)
+    return []
+
+
+def _get_youtube_title_oembed(youtube_url):
+    clean_url, vid_id = _canonical_youtube_url(youtube_url)
+    cache_key = vid_id or clean_url
+    cached = _cache_get(_YT_TITLE_CACHE, cache_key)
+    if cached:
+        return cached
     try:
-        db.save()
+        ep = "https://www.youtube.com/oembed?url=" + urllib.parse.quote(clean_url, safe="") + "&format=json"
+        data = _http_get_json(ep, timeout=4, retries=1)
+        title = (data.get("title") or "").strip()
+        if title:
+            _cache_set(_YT_TITLE_CACHE, cache_key, title, ttl=3600)
+            return title
+    except Exception:
+        pass
+    return None
+
+
+def _is_drm_error(err_text):
+    low = str(err_text or "").lower()
+    return any(k in low for k in ("drm protected", "drm-protected", "widevine", "encrypted hls"))
+
+
+def _cleanup_prefix_files(out_prefix):
+    try:
+        for entry in os.scandir(DOWNLOAD_DIR):
+            if entry.is_file() and entry.name.startswith(out_prefix + "."):
+                _safe_remove(entry.path)
+    except OSError:
+        pass
+
+
+def _run_ytdlp_cli(
+    target,
+    out_prefix,
+    use_cookies=False,
+    clients=None,
+    proxy_url="",
+    timeout_sec=20,
+    allow_playlist=False,
+    ignore_errors=False,
+    max_downloads=None,
+    match_filter=None,
+):
+    """اجرای yt-dlp در پراسس جداگانه با Kill قطعی و پشتیبانی از ردکردن ترک‌های DRM در جست‌وجو."""
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    out_tmpl = os.path.join(DOWNLOAD_DIR, f"{out_prefix}.%(ext)s")
+    print_spec = "after_move:%(title)s|||%(duration)s" if ignore_errors else "%(title)s|||%(duration)s"
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "--no-warnings", "--no-progress", "--force-ipv4", "--geo-bypass",
+        "--socket-timeout", "6", "--retries", "1", "--fragment-retries", "1",
+        "--concurrent-fragments", "4", "--http-chunk-size", "10M",
+        "--no-simulate", "--print", print_spec,
+        "-f", "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/18",
+        "-o", out_tmpl,
+    ]
+    if not allow_playlist:
+        cmd.append("--no-playlist")
+    if ignore_errors:
+        cmd.append("--ignore-errors")
+    if max_downloads:
+        cmd += ["--max-downloads", str(int(max_downloads))]
+    if match_filter:
+        cmd += ["--match-filter", str(match_filter)]
+    if clients:
+        cmd += ["--extractor-args", f"youtube:player_client={','.join(clients)};skip=translated_subs"]
+    pot_url = _get_healthy_pot_url()
+    if pot_url:
+        cmd += ["--extractor-args", f"youtubepot-bgutilhttp:base_url={pot_url}"]
+    if proxy_url:
+        cmd += ["--proxy", proxy_url]
+    if use_cookies:
+        _ensure_cookies_file()
+        if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+            cmd += ["--cookies", COOKIES_FILE]
+    cmd.append(target)
+
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        _cleanup_prefix_files(out_prefix)
+        raise TimeoutError(f"مهلت دانلود yt-dlp ({timeout_sec}s) تمام شد.")
+
+    raw_file = None
+    try:
+        for entry in os.scandir(DOWNLOAD_DIR):
+            if (
+                entry.is_file()
+                and entry.name.startswith(out_prefix + ".")
+                and not entry.name.endswith((".part", ".ytdl", ".temp", ".json"))
+                and entry.stat().st_size > 1024
+            ):
+                raw_file = entry.path
+                break
+    except OSError:
+        pass
+
+    # در حالت max-downloads=1 کد خروجی 101 طبیعی است؛ در حالت ignore-errors کد 1 پس از رد کردن موارد DRM طبیعی است
+    ok_codes = {0}
+    if max_downloads:
+        ok_codes.add(101)
+    if ignore_errors:
+        ok_codes.add(1)
+
+    if not raw_file or proc.returncode not in ok_codes:
+        _cleanup_prefix_files(out_prefix)
+        stderr_out = (proc.stderr or proc.stdout or "").strip()
+        if _is_drm_error(stderr_out):
+            raise RuntimeError("این ترک دارای قفل DRM است و قابل دریافت نیست (DRM protected).")
+        lines = [ln.strip() for ln in stderr_out.splitlines() if ln.strip()]
+        raise RuntimeError(lines[-1][:220] if lines else f"yt-dlp error ({proc.returncode})")
+
+    title, duration = "", 0
+    for line in (proc.stdout or "").splitlines():
+        if "|||" in line:
+            t_part, d_part = line.rsplit("|||", 1)
+            title = t_part.strip()
+            try:
+                duration = int(float(d_part.strip()))
+            except Exception:
+                duration = 0
+    return raw_file, title, duration
+
+
+def download_via_ytdlp(youtube_url, out_path=None, max_seconds=18):
+    """دانلود مستقیم از یوتیوب با پراسس Killشونده yt-dlp و کش دیسک پایدار."""
+    global _LAST_WORKING_YTDLP_STRATEGY
+    target, vid_id = _canonical_youtube_url(youtube_url)
+    if not target:
+        raise RuntimeError("لینک یوتیوب خالی است.")
+    vid_id = vid_id or f"yt_{_stable_id(target)}"
+    dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"{vid_id}.mp3")
+
+    if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 10240:
+        dur = get_audio_duration(dest_mp3)
+        if dur > 0:
+            return {
+                "title": _get_youtube_title_oembed(target) or vid_id,
+                "file": dest_mp3, "url": target, "duration": dur, "source": "YouTube (Cache)",
+            }
+
+    _ensure_cookies_file()
+    has_cookies = os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0
+    configured_proxy = _get_configured_proxy()
+
+    all_strategies = []
+    if has_cookies:
+        all_strategies.append(("cookies+mweb/web", True, ["mweb", "web"]))
+    all_strategies.extend([("android_vr", False, ["android_vr"]), ("ios", False, ["ios"])])
+
+    now = time.time()
+    with _STATE_LOCK:
+        strategies = [s for s in all_strategies if _YTDLP_STRATEGY_COOLDOWN.get(s[0], 0) <= now] or list(all_strategies)
+        last_strat = _LAST_WORKING_YTDLP_STRATEGY
+    if last_strat:
+        strategies.sort(key=lambda s: 0 if s[0] == last_strat else 1)
+
+    use_proxy = bool(configured_proxy)
+    last_err = None
+    started = time.monotonic()
+
+    for label, use_cookies, clients in strategies[:2]:
+        elapsed = time.monotonic() - started
+        if elapsed >= max_seconds:
+            break
+        per_timeout = max(7, min(14, int(max_seconds - elapsed)))
+        for attempt_proxy in ([True, False] if use_proxy else [False]):
+            proxy_url = configured_proxy if attempt_proxy else ""
+            out_prefix = f"{vid_id}_cli_{int(time.time() * 1000) % 100000}"
+            raw_file = None
+            try:
+                raw_file, title, duration = _run_ytdlp_cli(
+                    target, out_prefix, use_cookies=use_cookies,
+                    clients=clients, proxy_url=proxy_url, timeout_sec=per_timeout,
+                )
+                mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+                cleanup_downloads(keep_paths=[mp3_path])
+                if title:
+                    _cache_set(_YT_TITLE_CACHE, vid_id, str(title), ttl=3600)
+                with _STATE_LOCK:
+                    _LAST_WORKING_YTDLP_STRATEGY = label
+                    _YTDLP_STRATEGY_COOLDOWN.pop(label, None)
+                return {
+                    "title": str(title or vid_id), "file": mp3_path, "url": target,
+                    "duration": duration or get_audio_duration(mp3_path), "source": "YouTube",
+                }
+            except Exception as e:
+                last_err = e
+                if attempt_proxy and _is_proxy_or_ssl_error(e):
+                    use_proxy = False
+                    continue
+                if any(k in str(e).lower() for k in ("sign in", "bot", "403", "forbidden", "timed out")):
+                    with _STATE_LOCK:
+                        _YTDLP_STRATEGY_COOLDOWN[label] = time.time() + 180
+                break
+            finally:
+                if raw_file:
+                    _safe_remove(raw_file, keep_path=dest_mp3)
+    raise last_err or RuntimeError("دانلود مستقیم از یوتیوب ناموفق بود.")
+
+
+def download_via_pytubefix(query_or_url, out_path=None):
+    from pytubefix import YouTube
+    target, vid_id = _canonical_youtube_url(query_or_url)
+    if not target.startswith(("http://", "https://")):
+        raise RuntimeError("لینک یوتیوب معتبر نیست.")
+    last_err = None
+    for client_name in ("ANDROID_VR", "IOS"):
+        raw_file = None
+        dest_mp3 = None
+        try:
+            yt = YouTube(target, client=client_name)
+            stream = yt.streams.filter(only_audio=True).order_by("abr").desc().first()
+            if not stream:
+                continue
+            vid = getattr(yt, "video_id", None) or vid_id or f"ptf_{_stable_id(target)}"
+            raw_file = os.path.join(DOWNLOAD_DIR, f"ptf_{vid}.m4a")
+            dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"{vid}.mp3")
+            stream_url = getattr(stream, "url", "") or ""
+            if stream_url:
+                _download_binary(stream_url, raw_file, timeout=8, retries=1, max_total_seconds=20)
+            else:
+                raw_file = stream.download(output_path=DOWNLOAD_DIR, filename_prefix="ptf_")
+            mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+            cleanup_downloads(keep_paths=[mp3_path])
+            if getattr(yt, "title", None):
+                _cache_set(_YT_TITLE_CACHE, vid, str(yt.title), ttl=3600)
+            return {
+                "title": yt.title or vid, "file": mp3_path, "url": target,
+                "duration": int(yt.length or 0) or get_audio_duration(mp3_path), "source": "YouTube",
+            }
+        except Exception as e:
+            last_err = e
+        finally:
+            if raw_file:
+                _safe_remove(raw_file, keep_path=dest_mp3)
+    raise last_err or RuntimeError("دانلود با pytubefix ناموفق بود.")
+
+
+def download_parssource_item(item, out_path=None, timeout_sec=20):
+    """دانلود مستقیم یک نتیجه Parssource با تلاش خودکار روی همه کیفیت‌ها (320 -> 128 -> استخراج از صفحه)."""
+    if not isinstance(item, dict):
+        raise RuntimeError("آیتم Parssource معتبر نیست.")
+    title = (item.get("title") or "Music").strip()
+    duration = int(item.get("duration") or 0)
+    page_url = (item.get("page_url") or "").strip()
+    site_name = (item.get("site") or "").strip()
+    src_label = f"Parssource • {site_name}" if site_name else "Parssource smusic"
+    ps_proxy = _get_parssource_proxy()
+    started = time.monotonic()
+
+    def _rem():
+        return max(0.0, float(timeout_sec) - (time.monotonic() - started))
+
+    urls_to_try = []
+    for u in ([item.get("url")] + list(item.get("alt_urls") or [])):
+        u = str(u or "").strip()
+        if u.startswith(("http://", "https://")) and u not in urls_to_try:
+            urls_to_try.append(u)
+
+    if not urls_to_try and page_url.startswith(("http://", "https://")):
+        try:
+            extracted = _extract_mp3_from_webpage(page_url, timeout=7)
+            if extracted:
+                urls_to_try.append(extracted)
+        except Exception:
+            pass
+
+    last_err = None
+    for dl_url in urls_to_try:
+        rem = _rem()
+        if rem < 3.0:
+            break
+        safe_id = _stable_id(dl_url)
+        raw_file = os.path.join(DOWNLOAD_DIR, f"ps_{safe_id}.raw")
+        dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"ps_{safe_id}_ready.mp3")
+        if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 10240:
+            dur = get_audio_duration(dest_mp3)
+            if dur > 0:
+                return {
+                    "title": str(title), "file": dest_mp3, "url": dl_url,
+                    "duration": duration or dur, "source": f"{src_label} (Cache)",
+                    "cover": item.get("cover") or "", "site": site_name,
+                }
+        headers = {"Referer": page_url} if page_url else None
+        try:
+            if _download_binary(
+                dl_url, raw_file, headers=headers,
+                timeout=min(8, max(5, int(rem))),
+                retries=1, max_total_seconds=max(8, int(rem)),
+                proxy_url=ps_proxy,
+            ):
+                mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+                cleanup_downloads(keep_paths=[mp3_path])
+                return {
+                    "title": str(title), "file": mp3_path, "url": dl_url,
+                    "duration": duration or get_audio_duration(mp3_path),
+                    "source": src_label,
+                    "cover": item.get("cover") or "", "site": site_name,
+                }
+        except Exception as e:
+            print(f"[Parssource DL] Failed ({_mask_secret_url(dl_url)}): {e}", flush=True)
+            last_err = e
+        finally:
+            _safe_remove(raw_file, keep_path=dest_mp3)
+
+    # اگر هیچ‌کدام از لینک‌های مستقیم جواب نداد، استخراج از لینک صفحه امتحان می‌شود
+    if page_url.startswith(("http://", "https://")) and _rem() >= 5.0:
+        try:
+            extracted = _extract_mp3_from_webpage(page_url, timeout=7)
+            if extracted and extracted not in urls_to_try:
+                safe_id = _stable_id(extracted)
+                raw_file = os.path.join(DOWNLOAD_DIR, f"ps_{safe_id}.raw")
+                dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"ps_{safe_id}_ready.mp3")
+                try:
+                    if _download_binary(
+                        extracted, raw_file, headers={"Referer": page_url},
+                        timeout=8, retries=1, max_total_seconds=max(8, int(_rem())),
+                        proxy_url=ps_proxy,
+                    ):
+                        mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+                        cleanup_downloads(keep_paths=[mp3_path])
+                        return {
+                            "title": str(title), "file": mp3_path, "url": extracted,
+                            "duration": duration or get_audio_duration(mp3_path),
+                            "source": src_label,
+                            "cover": item.get("cover") or "", "site": site_name,
+                        }
+                finally:
+                    _safe_remove(raw_file, keep_path=dest_mp3)
+        except Exception as e:
+            last_err = e
+
+    raise last_err or RuntimeError("دانلود فایل صوتی از Parssource ناموفق بود.")
+
+
+def download_via_parssource(query, out_path=None, timeout_sec=26):
+    """دانلود مستقیم از Parssource smusic با جست‌وجوی ۸ نتیجه و سوییچ خودکار بین سایت‌های مختلف منبع."""
+    clean_q = (query or "").strip()
+    if not clean_q or not _parssource_ok():
+        raise RuntimeError("سرویس Parssource در دسترس نیست.")
+    started = time.monotonic()
+    items = search_parssource_music(clean_q, limit=8, page=1)
+    if not items:
+        raise RuntimeError(f"نتیجه‌ای برای «{clean_q}» در وب‌سرویس Parssource پیدا نشد.")
+    last_err = None
+    failed_hosts = set()
+    for item in items:
+        rem = float(timeout_sec) - (time.monotonic() - started)
+        if rem < 5.0:
+            break
+        primary_host = urllib.parse.urlparse(item.get("url") or "").netloc.lower()
+        # اگر یک هاست خاص روی آی‌پی سرور خطا داد، ابتدا سراغ سایت‌های منبع دیگر می‌رویم
+        if primary_host and primary_host in failed_hosts and len(items) > 1:
+            continue
+        try:
+            return download_parssource_item(item, out_path=out_path, timeout_sec=min(14, max(7, int(rem))))
+        except Exception as e:
+            last_err = e
+            if primary_host:
+                failed_hosts.add(primary_host)
+    raise last_err or RuntimeError("دانلود از سایت‌های منبع Parssource ناموفق بود.")
+
+
+def download_via_soundcloud_ytdlp(query_or_url, out_path=None, timeout_sec=22):
+    """دانلود سریع از SoundCloud با رد خودکار نتایج DRM و پیش‌نمایش‌های ۳۰ ثانیه‌ای."""
+    raw_target = (query_or_url or "").strip()
+    if not raw_target:
+        raise RuntimeError("نام آهنگ خالی است.")
+    is_url = raw_target.lower().startswith(("http://", "https://"))
+    clean_q = raw_target if is_url else _clean_music_query(raw_target)
+    if not clean_q:
+        raise RuntimeError("نام آهنگ خالی است.")
+
+    safe_id = _stable_id(clean_q.lower())
+    dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"sc_{safe_id}_ready.mp3")
+    if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 10240:
+        dur = get_audio_duration(dest_mp3)
+        if dur > 0:
+            return {
+                "title": clean_q if not is_url else "SoundCloud",
+                "file": dest_mp3, "url": clean_q if is_url else "",
+                "duration": dur, "source": "SoundCloud (Cache)",
+            }
+
+    out_prefix = f"sc_{safe_id}_{int(time.time() * 1000) % 100000}"
+    raw_file = None
+    try:
+        if is_url:
+            raw_file, title, duration = _run_ytdlp_cli(
+                clean_q, out_prefix, timeout_sec=timeout_sec,
+            )
+        else:
+            # جست‌وجوی ۵ نتیجه و ردکردن خودکار ترک‌های دارای DRM و پیش‌نمایش ۳۰ ثانیه‌ای
+            raw_file, title, duration = _run_ytdlp_cli(
+                f"scsearch5:{clean_q}",
+                out_prefix,
+                timeout_sec=timeout_sec,
+                allow_playlist=True,
+                ignore_errors=True,
+                max_downloads=1,
+                match_filter="!is_live & duration > 35",
+            )
+        mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+        cleanup_downloads(keep_paths=[mp3_path])
+        return {
+            "title": str(title or clean_q), "file": mp3_path, "url": clean_q if is_url else "",
+            "duration": duration or get_audio_duration(mp3_path), "source": "SoundCloud",
+        }
+    finally:
+        if raw_file:
+            _safe_remove(raw_file, keep_path=dest_mp3)
+
+
+def _download_youtube_url_internal(target_yt, out_path=None, fallback_query=None, remaining_fn=None):
+    """دانلود لایه‌ای از لینک یوتیوب (کش -> yt-dlp -> pytubefix) با مدیریت Cooldown."""
+    global _LAST_WORKING_YT_LAYER
+    clean_yt, vid_id = _canonical_youtube_url(target_yt)
+    cached_mp3 = out_path or (os.path.join(DOWNLOAD_DIR, f"{vid_id}.mp3") if vid_id else None)
+    if cached_mp3 and os.path.exists(cached_mp3) and os.path.getsize(cached_mp3) > 10240:
+        dur = get_audio_duration(cached_mp3)
+        if dur > 0:
+            return {
+                "title": fallback_query or _get_youtube_title_oembed(clean_yt) or vid_id,
+                "file": cached_mp3, "url": clean_yt, "duration": dur, "source": "YouTube (Cache)",
+            }
+
+    rem_fn = remaining_fn or (lambda: 20.0)
+    layers = [
+        ("yt-dlp", lambda rem: download_via_ytdlp(clean_yt, out_path=out_path, max_seconds=min(16, max(7, int(rem))))),
+        ("pytubefix", lambda rem: _run_with_hard_timeout(lambda: download_via_pytubefix(clean_yt, out_path=out_path), min(14, max(7, int(rem))))),
+    ]
+    now = time.time()
+    with _STATE_LOCK:
+        active_layers = [l for l in layers if _YT_LAYER_COOLDOWN.get(l[0], 0) <= now] or list(layers)
+        last_layer = _LAST_WORKING_YT_LAYER
+    if last_layer:
+        active_layers.sort(key=lambda x: 0 if x[0] == last_layer else 1)
+
+    errors = []
+    for name, fn in active_layers:
+        rem = rem_fn()
+        if rem < 6:
+            break
+        try:
+            res = fn(rem)
+            with _STATE_LOCK:
+                _LAST_WORKING_YT_LAYER = name
+                _YT_LAYER_COOLDOWN.pop(name, None)
+            return res
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+            with _STATE_LOCK:
+                _YT_LAYER_COOLDOWN[name] = time.time() + 240
+    raise RuntimeError(" | ".join(errors[:2]) or "دانلود از یوتیوب ناموفق بود.")
+
+
+def download_audio(query_or_url, out_path=None, fallback_query=None, max_total_seconds=42, skip_parssource=False):
+    """دانلود سریع و هوشمند با سقف زمانی واقعی، ردکردن DRM و جایگزینی خودکار منابع."""
+    target = (query_or_url or "").strip()
+    if not target:
+        raise RuntimeError("نام آهنگ یا لینک خالی است.")
+
+    t_start = time.monotonic()
+
+    def _remaining():
+        return max(0.0, float(max_total_seconds) - (time.monotonic() - t_start))
+
+    low = target.lower()
+
+    # ۱) لینک اسپاتیفای
+    if "open.spotify.com/" in low or "spotify.link/" in low:
+        return download_spotify_audio(target, out_path=out_path)
+
+    # ۲) لینک ساندکلود
+    if "soundcloud.com/" in low or "on.soundcloud.com/" in low:
+        try:
+            return download_via_soundcloud_ytdlp(target, out_path=out_path, timeout_sec=min(24, max(10, int(_remaining()))))
+        except Exception as sc_err:
+            if _is_drm_error(sc_err):
+                if fallback_query:
+                    return download_audio(fallback_query, out_path=out_path, max_total_seconds=max(15, int(_remaining())))
+                raise RuntimeError("این ترک در ساندکلود دارای قفل DRM است و قابل دریافت نیست؛ لطفاً نام آهنگ را با «پخش نام آهنگ» یا «پخش یوتیوب ...» ارسال کنید.") from sc_err
+            raise
+
+    # ۳) لینک دانلود مستقیم GFw
+    if low.startswith(("http://", "https://")) and "api.gfwdev.ir/music/download/" in low:
+        return download_via_gfw_music(target, out_path=out_path)
+
+    # ۴) لینک مستقیم فایل صوتی (MP3 / M4A / OGG / OPUS / WAV / FLAC)
+    if low.startswith(("http://", "https://")) and _RE_DIRECT_AUDIO_EXT.search(low):
+        return download_from_google_result(target, title=fallback_query or "", query=fallback_query or "", out_path=out_path)
+
+    # ۵) لینک یوتیوب
+    if "youtube.com/" in low or "youtu.be/" in low:
+        clean_yt, _ = _canonical_youtube_url(target)
+        yt_err = ""
+        try:
+            return _download_youtube_url_internal(clean_yt, out_path=out_path, fallback_query=fallback_query, remaining_fn=_remaining)
+        except Exception as e:
+            yt_err = str(e)
+
+        raw_title = _get_youtube_title_oembed(clean_yt) or ""
+        candidates = []
+        for q in (fallback_query, _clean_music_query(raw_title), raw_title):
+            q = (q or "").strip()
+            if q and q not in candidates:
+                candidates.append(q)
+
+        for cand in candidates[:2]:
+            if _remaining() < 6:
+                break
+            if _parssource_ok():
+                try:
+                    return download_via_parssource(cand, out_path=out_path, timeout_sec=min(12, max(6, int(_remaining()))))
+                except Exception:
+                    pass
+            if _get_gfw_music_search_key() and _remaining() >= 6:
+                try:
+                    res = _run_with_hard_timeout(lambda c=cand: download_via_gfw_music(c, out_path=out_path), min(14, max(6, int(_remaining()))))
+                    res["source"] = "GFw Music"
+                    return res
+                except Exception:
+                    pass
+            if _remaining() >= 6:
+                try:
+                    res = download_via_soundcloud_ytdlp(cand, out_path=out_path, timeout_sec=min(16, max(7, int(_remaining()))))
+                    res["source"] = "SoundCloud"
+                    return res
+                except Exception:
+                    pass
+        raise RuntimeError("دانلود از یوتیوب در مهلت مجاز انجام نشد: " + yt_err)
+
+    # ۶) جست‌وجوی متنی عمومی: اولویت اول و اصلی Parssource smusic (۲۲۰ هزار+ آهنگ)
+    errors = []
+
+    if (not skip_parssource) and _parssource_ok() and _remaining() >= 8:
+        try:
+            ps_budget = int(_remaining()) if PARSSOURCE_ONLY else min(26, int(_remaining()))
+            return download_via_parssource(target, out_path=out_path, timeout_sec=ps_budget)
+        except Exception as e:
+            print(f"[Parssource] fallback from '{target}': {e}", flush=True)
+            errors.append(f"Parssource: {e}")
+            if PARSSOURCE_ONLY:
+                raise RuntimeError(f"دانلود از وب‌سرویس Parssource ناموفق بود: {e}") from e
+
+    if _get_gfw_music_search_key() and _remaining() >= 8:
+        try:
+            return _run_with_hard_timeout(lambda: download_via_gfw_music(target, out_path=out_path), min(14, int(_remaining())))
+        except Exception as e:
+            errors.append(f"GFw: {e}")
+
+    if _remaining() >= 8:
+        try:
+            return download_via_soundcloud_ytdlp(target, out_path=out_path, timeout_sec=min(16, max(8, int(_remaining() * 0.55))))
+        except Exception as e:
+            errors.append(f"SoundCloud: {e}")
+
+    if _remaining() >= 7:
+        try:
+            yt_res = search_youtube_music(target, max_results=2)
+            for item in (yt_res or []):
+                yt_url = item.get("url")
+                if not yt_url or _remaining() < 6:
+                    continue
+                try:
+                    res = _download_youtube_url_internal(
+                        yt_url,
+                        out_path=out_path,
+                        fallback_query=item.get("title") or target,
+                        remaining_fn=_remaining,
+                    )
+                    if not res.get("title") or res["title"] == _extract_yt_id(yt_url):
+                        res["title"] = item.get("title") or target
+                    return res
+                except Exception as ye:
+                    errors.append(f"YouTube: {ye}")
+        except Exception as e:
+            errors.append(f"YouTube Search: {e}")
+
+    raise RuntimeError("آهنگ از هیچ‌یک از منابع قابل دانلود نبود: " + " | ".join(errors[:3]))
+
+
+# ==================== جست‌وجو و دانلود مستقیم گوگل ====================
+_GOOGLE_SKIP_DOMAINS = (
+    "google.com", "googleusercontent.com", "gstatic.com", "googleapis.com",
+    "accounts.google", "support.google", "policies.google", "maps.google",
+    "webcache.googleusercontent", "translate.google", "w3.org", "schema.org",
+)
+
+
+def _is_valid_web_url(url):
+    if not url or not str(url).startswith(("http://", "https://")):
+        return False
+    low = str(url).lower()
+    if any(d in low for d in _GOOGLE_SKIP_DOMAINS):
+        return False
+    return not any(ext in low for ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".css", ".js", ".ico"))
+
+
+def _build_google_query(query):
+    q = (query or "").strip()
+    if not q:
+        return ""
+    if any(k in q.lower() for k in ("دانلود", "آهنگ", "موزیک", "mp3", "download", "music", "song")):
+        return q
+    return f"دانلود آهنگ {q}" if re.search(r"[\u0600-\u06FF]", q) else f"{q} mp3 download"
+
+
+def _strip_tags(text):
+    return _RE_MULTI_SPACE.sub(" ", html.unescape(_RE_HTML_TAGS.sub(" ", str(text or "")))).strip()
+
+
+def _parse_google_html(page_html, orig_query, max_results=5):
+    results, seen = [], set()
+    patterns = (
+        r'href="/url\?(?:[^"&]*&(?:amp;)?)?q=(https?://[^"&]+)(?:&amp;|&|")[^"]*"[^>]*>(.*?)</a>',
+        r'<a[^>]+href="(https?://[^"]+)"[^>]*>.*?<h3[^>]*>(.*?)</h3>',
+    )
+    for idx_pat, pat in enumerate(patterns):
+        for m in re.finditer(pat, page_html, re.I | re.S):
+            raw_url = urllib.parse.unquote(html.unescape(m.group(1))) if idx_pat == 0 else html.unescape(m.group(1))
+            title = _strip_tags(m.group(2))
+            if not _is_valid_web_url(raw_url) or raw_url in seen:
+                continue
+            if len(title) < 3 or title.lower() in ("cached", "similar", "translate this page"):
+                title = urllib.parse.urlparse(raw_url).netloc or orig_query
+            seen.add(raw_url)
+            results.append({
+                "id": len(results) + 1, "title": title[:120], "url": raw_url,
+                "duration": 0, "source": "Google", "query": orig_query,
+            })
+            if len(results) >= max_results:
+                return results
+    return results
+
+
+def search_google_web_music(query, max_results=5):
+    """جست‌وجوی گوگل از طریق Google Programmable Search JSON API با کش ۱۰ دقیقه‌ای."""
+    orig = (query or "").strip()
+    if not orig:
+        return []
+    key = (orig.lower(), int(max_results))
+    cached = _cache_get(_GOOGLE_SEARCH_CACHE, key)
+    if cached is not None:
+        return [dict(x) for x in cached]
+
+    api_key = (os.getenv("GOOGLE_API_KEY") or "").strip()
+    cse_id = (os.getenv("GOOGLE_CSE_ID") or "").strip()
+    if not api_key or not cse_id:
+        raise RuntimeError("برای جست‌وجوی گوگل، GOOGLE_API_KEY و GOOGLE_CSE_ID را تنظیم کنید.")
+    params = urllib.parse.urlencode({
+        "key": api_key, "cx": cse_id, "q": _build_google_query(orig),
+        "num": max(1, min(10, int(max_results))),
+    })
+    data = _http_get_json("https://www.googleapis.com/customsearch/v1?" + params, timeout=10, retries=1)
+    results = []
+    for item in (data.get("items") or [])[:max_results]:
+        link = (item.get("link") or "").strip()
+        title = _strip_tags(item.get("title") or orig)
+        if _is_valid_web_url(link):
+            results.append({
+                "id": len(results) + 1, "title": title[:120], "url": link,
+                "duration": 0, "source": "Google Programmable Search", "query": orig,
+            })
+    if results:
+        _cache_set(_GOOGLE_SEARCH_CACHE, key, [dict(x) for x in results], ttl=600)
+    return results
+
+
+def _extract_mp3_from_webpage(page_url, timeout=10):
+    headers = {"User-Agent": UA_DESKTOP, "Accept-Encoding": "gzip", "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8"}
+    with urllib.request.urlopen(urllib.request.Request(page_url, headers=headers), timeout=timeout) as resp:
+        page_html = _read_http_text(resp).replace("\\/", "/")
+
+    raw_matches = re.findall(r"""(?:https?:)?//[^\s"'<>\\]+\.(?:mp3|m4a|ogg)(?:\?[^\s"'<>\\]*)?""", page_html, re.I)
+    for rel in re.findall(r"""(?:href|src)\s*=\s*["']([^"'#]+\.(?:mp3|m4a|ogg)(?:\?[^"']*)?)["']""", page_html, re.I):
+        raw_matches.append(urllib.parse.urljoin(page_url, html.unescape(rel.strip())))
+
+    candidates, seen = [], set()
+    for raw in raw_matches:
+        link = html.unescape(raw).strip()
+        if link.startswith("//"):
+            link = "https:" + link
+        if not link.startswith(("http://", "https://")) or link in seen:
+            continue
+        seen.add(link)
+        low = link.lower()
+        score = (50 if ".mp3" in low else 35)
+        score += 100 if "320" in low else 70 if "256" in low else 50 if "192" in low else 30 if "128" in low else 0
+        if any(b in low for b in ("demo", "teaser", "preview", "sample", "ringtone", "intro", "promo")):
+            score -= 120
+        candidates.append((score, link))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return candidates[0][1]
+
+
+def download_from_google_result(url, title="", query="", out_path=None):
+    """دانلود فایل صوتی مستقیم یا ارجاع هوشمند به یوتیوب/اسپاتیفای/ساندکلود."""
+    target_url = (url or "").strip()
+    low = target_url.lower()
+    if not target_url.startswith(("https://", "http://")):
+        raise RuntimeError("لینک نتیجه معتبر نیست.")
+    if "youtube.com/" in low or "youtu.be/" in low:
+        return download_via_ytdlp(target_url, out_path=out_path)
+    if "open.spotify.com/" in low or "spotify.link/" in low:
+        return download_spotify_audio(target_url, out_path=out_path)
+    if "soundcloud.com/" in low or "on.soundcloud.com/" in low:
+        return download_via_soundcloud_ytdlp(target_url, out_path=out_path)
+    if not _RE_DIRECT_AUDIO_EXT.search(low):
+        raise RuntimeError("این نتیجه صفحه وب است، نه فایل صوتی مستقیم؛ لینک دانلود رسمی را باز کنید.")
+
+    safe_id = _stable_id(target_url)
+    raw_file = os.path.join(DOWNLOAD_DIR, f"gweb_{safe_id}.audio")
+    dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"gweb_{safe_id}_ready.mp3")
+    if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 10240:
+        dur = get_audio_duration(dest_mp3)
+        if dur > 0:
+            return {
+                "title": (title or query or "Audio").strip(), "file": dest_mp3,
+                "url": target_url, "duration": dur, "source": "Google direct audio (Cache)",
+            }
+
+    os.makedirs(os.path.dirname(raw_file) or ".", exist_ok=True)
+    try:
+        if _download_binary(target_url, raw_file, timeout=15, retries=1, max_total_seconds=35):
+            mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+            cleanup_downloads(keep_paths=[mp3_path])
+            return {
+                "title": (title or query or "Audio").strip(), "file": mp3_path,
+                "url": target_url, "duration": get_audio_duration(mp3_path), "source": "Google direct audio",
+            }
+    finally:
+        _safe_remove(raw_file, keep_path=dest_mp3)
+    raise RuntimeError("دانلود فایل صوتی از لینک مستقیم ناموفق بود.")
+
+
+def download_first_from_google_results(results, query="", out_path=None):
+    last_err = None
+    for item in (results or [])[:5]:
+        url = (item.get("url") or "").strip() if isinstance(item, dict) else ""
+        if not url:
+            continue
+        try:
+            return download_from_google_result(url, title=item.get("title") or query, query=query, out_path=out_path)
+        except Exception as e:
+            last_err = e
+    raise last_err or RuntimeError("لینک مستقیم MP3 در نتایج گوگل پیدا نشد.")
+
+
+# ==================== اسپاتیفای مستقیم ====================
+def resolve_spotify_metadata(spotify_url):
+    """استخراج مستقیم عنوان و خواننده از لینک اسپاتیفای (oEmbed رسمی + متاتگ صفحه)."""
+    url = (spotify_url or "").strip()
+    if not url:
+        return {"title": "", "artist": "", "full_title": "", "url": ""}
+    headers = {"User-Agent": UA_DESKTOP, "Accept-Encoding": "gzip", "Accept-Language": "en-US,en;q=0.9"}
+    if "spotify.link/" in url.lower():
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=8) as resp:
+                url = resp.geturl() or url
+        except Exception:
+            pass
+
+    m_tid = re.search(r"open\.spotify\.com/(?:intl-[a-z-]+/)?track/([A-Za-z0-9]+)", url, re.I)
+    canonical = f"https://open.spotify.com/track/{m_tid.group(1)}" if m_tid else url
+    title, artist = "", ""
+
+    try:
+        data = _http_get_json("https://open.spotify.com/oembed?url=" + urllib.parse.quote(canonical, safe=""), timeout=8, retries=1)
+        title = (data.get("title") or "").strip()
+        artist = (data.get("author_name") or "").strip()
     except Exception:
         pass
 
-
-class KeepAliveHandler(BaseHTTPRequestHandler):
-    def _build_body(self):
-        with RADIO_RELAYS_LOCK:
-            relays_count = len(RADIO_RELAYS)
-        payload = {
-            "status": "ok",
-            "version": "v2.17_radio_clean",
-            "uptime_sec": int(time.time() - BOT_START_TS),
-            "active_playbacks": len(ACTIVE_TASKS),
-            "active_radio_relays": relays_count,
-            "poll_ok": HEALTH_STATE["poll_ok"],
-        }
-        return json.dumps(payload).encode("utf-8")
-
-    def do_GET(self):
-        clean_path = (self.path or "/").split("?", 1)[0]
-        if clean_path.startswith("/radio/"):
-            token = clean_path[len("/radio/"):].removesuffix(".mp3").strip("/")
-            with RADIO_RELAYS_LOCK:
-                relay = RADIO_RELAYS.get(token)
-            if not relay:
-                self.send_response(404)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "audio/mpeg")
-            self.send_header("Cache-Control", "no-cache, no-store")
-            self.send_header("Connection", "close")
-            self.end_headers()
+    if not title or not artist:
+        pages = [canonical] + ([f"https://open.spotify.com/embed/track/{m_tid.group(1)}"] if m_tid else [])
+        for page in pages:
             try:
-                for chunk in relay.iter_chunks():
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError):
+                with urllib.request.urlopen(urllib.request.Request(page, headers=headers), timeout=8) as resp:
+                    phtml = _read_http_text(resp)
+                if not title:
+                    m_og = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', phtml, re.I)
+                    if m_og:
+                        title = html.unescape(m_og.group(1)).strip()
+                if not artist:
+                    m_t = re.search(r"<title>(.*?)</title>", phtml, re.I | re.S)
+                    if m_t:
+                        m_by = re.search(r"^(.*?)\s*-\s*(?:song(?:\s+and\s+lyrics)?\s+by|Single\s+by)\s+(.*?)\s*\|\s*Spotify", html.unescape(m_t.group(1)).strip(), re.I)
+                        if m_by:
+                            title = title or m_by.group(1).strip()
+                            artist = m_by.group(2).strip()
+                if not artist:
+                    m_d = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', phtml, re.I)
+                    if m_d and "·" in m_d.group(1):
+                        cand = html.unescape(m_d.group(1)).split("·", 1)[0].strip()
+                        if cand and "listen to" not in cand.lower():
+                            artist = cand
+                if title and artist:
+                    break
+            except Exception:
                 pass
-            return
 
-        if clean_path in ("/", "/health", "/healthz", "/ping"):
-            body = self._build_body()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-
-    def do_HEAD(self):
-        clean_path = (self.path or "/").split("?", 1)[0]
-        if clean_path.startswith("/radio/"):
-            token = clean_path[len("/radio/"):].removesuffix(".mp3").strip("/")
-            with RADIO_RELAYS_LOCK:
-                exists = token in RADIO_RELAYS
-            self.send_response(200 if exists else 404)
-            if exists:
-                self.send_header("Content-Type", "audio/mpeg")
-            self.end_headers()
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    def log_message(self, format, *args):
-        pass
+    full_title = f"{artist} - {title}".strip(" -") if (artist and title and artist.lower() not in title.lower()) else (title or artist)
+    return {"title": title, "artist": artist, "full_title": full_title, "url": canonical}
 
 
-def start_keep_alive_server(port=None):
-    global HTTP_SERVER_PORT
-    bind_port = int(port or HTTP_SERVER_PORT)
-    server = ThreadingHTTPServer(("0.0.0.0", bind_port), KeepAliveHandler)
-    HTTP_SERVER_PORT = server.server_address[1]
-    print(f"Healthcheck & Radio Relay server listening on 0.0.0.0:{HTTP_SERVER_PORT} (/health, /radio)...", flush=True)
-    server.serve_forever()
+def download_spotify_audio(query_or_url, out_path=None):
+    """پخش و دانلود مستقیم اسپاتیفای بدون هیچ وب‌سرویس خارجی."""
+    target = (query_or_url or "").strip()
+    if not target:
+        raise RuntimeError("نام آهنگ یا لینک اسپاتیفای خالی است.")
 
+    spotify_url, expected_dur = "", 0
+    if "open.spotify.com/" in target.lower() or "spotify.link/" in target.lower():
+        meta = resolve_spotify_metadata(target)
+        spotify_url = meta.get("url") or target
+        display_title = meta.get("full_title") or ""
+        if not display_title:
+            raise RuntimeError("نام آهنگ از لینک اسپاتیفای قابل خواندن نبود.")
+        yt_queries = [f"{display_title} audio", display_title]
+    else:
+        display_title = target
+        for fn in (search_deezer_music, search_itunes_music):
+            items = fn(target, max_results=1)
+            if items and items[0].get("title"):
+                display_title = items[0]["title"].strip()
+                expected_dur = int(items[0].get("duration") or 0)
+                break
+        yt_queries = list(dict.fromkeys([f"{display_title} audio", display_title, target]))
 
-if __name__ == "__main__":
-    from rubpy import Client
-
-    session_name = resolve_session_name(os.getenv("SESSION_NAME", "music_bot"))
-    TARGET_GROUP_GUID = os.getenv("TARGET_GROUP_GUID", "").strip()
-    POLL_INTERVAL = max(0.8, float(os.getenv("POLL_INTERVAL", "1.5") or 1.5))
-    CHAT_LIST_CACHE_TTL = 45.0
-    MAINTENANCE_INTERVAL = 600.0
-
-    async def poll_loop(client, stop_event):
-        last_num_ids = {}
-        seen_ids = {}
-        cached_chats = []
-        cached_chats_exp = 0.0
-        next_cleanup = time.monotonic() + MAINTENANCE_INTERVAL
-        consecutive_errors = 0
-        print(f"Bot is running in HTTP Polling mode (session={session_name})...", flush=True)
-
-        while not stop_event.is_set():
+    errors = []
+    # ۱) دانلود مستقیم از یوتیوب
+    yt_url = None
+    for q in yt_queries[:2]:
+        yt_res = search_youtube_music(q, max_results=1)
+        if yt_res and yt_res[0].get("url"):
+            yt_url = yt_res[0]["url"]
+            break
+    if yt_url:
+        for name, fn in (
+            ("yt-dlp", lambda: download_via_ytdlp(yt_url, out_path=out_path, max_seconds=16)),
+            ("pytubefix", lambda: _run_with_hard_timeout(lambda: download_via_pytubefix(yt_url, out_path=out_path), 12)),
+        ):
             try:
-                now_mono = time.monotonic()
+                res = fn()
+                res.update({
+                    "title": display_title or res.get("title") or target,
+                    "url": spotify_url or yt_url,
+                    "duration": int(res.get("duration") or expected_dur or 0) or get_audio_duration(res.get("file")),
+                    "source": "Spotify",
+                })
+                return res
+            except Exception as e:
+                errors.append(f"{name}: {e}")
 
-                # پاک‌سازی دوره‌ای فایل‌های موقت و آزادسازی حافظه رم روی Railway
-                if now_mono >= next_cleanup:
-                    next_cleanup = now_mono + MAINTENANCE_INTERVAL
+    # ۲) دانلود مستقیم از SoundCloud
+    for sc_q in list(dict.fromkeys([display_title, target])):
+        try:
+            res = download_via_soundcloud_ytdlp(sc_q, out_path=out_path, timeout_sec=18)
+            res.update({
+                "title": display_title or res.get("title") or target,
+                "url": spotify_url or "",
+                "duration": int(res.get("duration") or expected_dur or 0) or get_audio_duration(res.get("file")),
+                "source": "Spotify",
+            })
+            return res
+        except Exception as e:
+            errors.append(f"SoundCloud: {e}")
+
+    # ۳) دانلود مستقیم از گوگل (در صورت تنظیم کلید API)
+    if (os.getenv("GOOGLE_API_KEY") or "").strip() and (os.getenv("GOOGLE_CSE_ID") or "").strip():
+        try:
+            g_res = search_google_web_music(display_title, max_results=4)
+            if g_res:
+                res = download_first_from_google_results(g_res, query=display_title, out_path=out_path)
+                res.update({"title": display_title or res.get("title") or target, "url": spotify_url, "source": "Spotify"})
+                return res
+        except Exception as e:
+            errors.append(f"Google: {e}")
+
+    raise RuntimeError(f"دانلود «{display_title}» از اسپاتیفای ناموفق بود: " + " | ".join(errors[:2]))
+
+
+# ==================== بخش جست‌وجوی Parssource smusic و 8D ====================
+PARSSOURCE_SMUSIC_API = os.getenv("PARSSOURCE_SMUSIC_API", "https://apis.parssource.ir/smusic/").strip().rstrip("/") + "/"
+PARSSOURCE_8D_API = os.getenv("PARSSOURCE_8D_API", "https://apis.parssource.ir/audio-8D/").strip()
+PARSSOURCE_TIMEOUT = float(os.getenv("PARSSOURCE_TIMEOUT", "15") or 15)
+_PARSSOURCE_DOWN_UNTIL = 0.0
+_PARSSOURCE_FAIL_COUNT = 0
+
+_PARSSOURCE_PAGE_KEYS = ("page_url", "page", "post_url", "web_url", "source_url", "article_url")
+_PARSSOURCE_IGNORE_URL_KEYS = ("cover", "image", "thumbnail", "thumb", "artwork", "photo", "avatar", "icon")
+_RE_IMAGE_EXT = re.compile(r"\.(?:jpg|jpeg|png|webp|gif|svg|ico)(?:\?|$)", re.I)
+
+
+def _parssource_ok():
+    with _STATE_LOCK:
+        return time.time() >= _PARSSOURCE_DOWN_UNTIL
+
+
+def _mark_parssource_ok():
+    global _PARSSOURCE_DOWN_UNTIL, _PARSSOURCE_FAIL_COUNT
+    with _STATE_LOCK:
+        _PARSSOURCE_FAIL_COUNT = 0
+        _PARSSOURCE_DOWN_UNTIL = 0.0
+
+
+def _mark_parssource_down(hard=False):
+    global _PARSSOURCE_DOWN_UNTIL, _PARSSOURCE_FAIL_COUNT
+    with _STATE_LOCK:
+        _PARSSOURCE_FAIL_COUNT += 1
+        if hard or _PARSSOURCE_FAIL_COUNT >= 2:
+            _PARSSOURCE_DOWN_UNTIL = time.time() + 20
+
+
+def _score_audio_link(url, label=""):
+    """امتیازدهی هوشمند به لینک‌های دانلود (اولویت: 320k -> 256k -> 192k -> 128k، حذف تصاویر و پیش‌نمایش)."""
+    u = str(url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return -999
+    low = u.lower()
+    lbl = str(label or "").lower()
+    if _RE_IMAGE_EXT.search(low):
+        return -999
+    score = 0
+    if _RE_DIRECT_AUDIO_EXT.search(low) or ".mp3" in low or ".m4a" in low:
+        score += 120
+    elif any(k in low for k in ("/dl/", "/download", "download=", "stream", "audio", "music")):
+        score += 45
+    combined = f"{lbl} {low}"
+    if "320" in combined or "flac" in combined or "lossless" in combined or "hq" in lbl or "high" in lbl:
+        score += 100
+    elif "256" in combined:
+        score += 80
+    elif "192" in combined:
+        score += 65
+    elif "128" in combined or "lq" in lbl or "medium" in lbl:
+        score += 50
+    elif "64" in combined:
+        score += 20
+    if any(b in combined for b in ("demo", "teaser", "preview", "sample", "ringtone", "promo")):
+        score -= 100
+    return score
+
+
+def _collect_parssource_links(item):
+    """استخراج همه لینک‌های دانلود صوتی (مرتب‌شده از بالاترین کیفیت)، لینک صفحه، کاور و برچسب کیفیت."""
+    if not isinstance(item, dict):
+        return [], [], "", ""
+
+    page_url = ""
+    for pk in _PARSSOURCE_PAGE_KEYS:
+        pv = item.get(pk)
+        if isinstance(pv, str) and pv.startswith(("http://", "https://")):
+            page_url = pv.strip()
+            break
+
+    cover_url = ""
+    for ck in ("cover", "image", "thumbnail", "artwork", "photo"):
+        cv = item.get(ck)
+        if isinstance(cv, str) and cv.startswith(("http://", "https://")):
+            cover_url = cv.strip()
+            break
+
+    found = []  # list of (score, quality_label, url)
+    seen = set()
+
+    def _add(url, label=""):
+        u = str(url or "").strip()
+        if not u.startswith(("http://", "https://")) or u in seen:
+            return
+        if u == cover_url:
+            return
+        sc = _score_audio_link(u, label=label)
+        if sc < 0:
+            return
+        seen.add(u)
+        q_lbl = ""
+        comb = f"{label} {u}".lower()
+        for q in ("320", "256", "192", "128", "64"):
+            if q in comb:
+                q_lbl = f"{q}k"
+                break
+        found.append((sc, q_lbl, u))
+
+    def _walk(obj, hint_label=""):
+        if isinstance(obj, str):
+            _add(obj, hint_label)
+        elif isinstance(obj, dict):
+            # اگر خود دیکشنری نماینده یک لینک کیفیت باشد (مثلاً {"quality": "320", "url": "..."})
+            direct_u = obj.get("url") or obj.get("link") or obj.get("download") or obj.get("download_url") or obj.get("file") or obj.get("href")
+            q_hint = obj.get("quality") or obj.get("bitrate") or obj.get("label") or obj.get("name") or hint_label
+            if isinstance(direct_u, str) and direct_u.startswith(("http://", "https://")):
+                _add(direct_u, str(q_hint or ""))
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if kl in _PARSSOURCE_IGNORE_URL_KEYS or kl in _PARSSOURCE_PAGE_KEYS:
+                    continue
+                if isinstance(v, (str, dict, list)):
+                    _walk(v, f"{hint_label} {k}".strip())
+        elif isinstance(obj, list):
+            for el in obj:
+                _walk(el, hint_label)
+
+    # ۱) کلیدهای صریح کیفیت بالا و پایین
+    explicit_keys = (
+        ("dl_320", "320"), ("link_320", "320"), ("link320", "320"), ("download_320", "320"),
+        ("dl320", "320"), ("mp3_320", "320"), ("quality_320", "320"), ("audio_320", "320"),
+        ("dl_256", "256"), ("mp3_256", "256"), ("link_256", "256"),
+        ("dl_192", "192"), ("mp3_192", "192"), ("link_192", "192"),
+        ("dl_128", "128"), ("link_128", "128"), ("link128", "128"), ("download_128", "128"),
+        ("dl128", "128"), ("mp3_128", "128"), ("quality_128", "128"), ("audio_128", "128"),
+    )
+    for k, q_lbl in explicit_keys:
+        v = item.get(k)
+        if isinstance(v, str):
+            _add(v, q_lbl)
+
+    # ۲) کلیدهای مجموعه‌ای لینک‌های دانلود (همه کیفیت‌ها)
+    container_keys = (
+        "download_links", "dl_links", "downloads", "links", "qualities",
+        "files", "audio_links", "mp3_links", "download_url", "audio_url",
+        "mp3_url", "stream_url", "direct_link", "direct_url", "music_url",
+        "track_url", "dl", "download", "mp3", "audio",
+    )
+    for ck in container_keys:
+        v = item.get(ck)
+        if v is not None:
+            _walk(v, ck)
+
+    # ۳) بررسی url / link فقط اگر واقعاً لینک فایل صوتی باشد (نه لینک صفحه HTML)
+    for uk in ("url", "link"):
+        v = item.get(uk)
+        if isinstance(v, str) and v.startswith(("http://", "https://")):
+            if _RE_DIRECT_AUDIO_EXT.search(v.lower()):
+                _add(v, uk)
+            elif not page_url:
+                page_url = v.strip()
+
+    # ۴) اسکن فراگیر سایر فیلدها (اگر نام کلید در آپدیت جدید وب‌سرویس تغییر کرده باشد)
+    if not found:
+        for k, v in item.items():
+            kl = str(k).lower()
+            if kl in _PARSSOURCE_IGNORE_URL_KEYS or kl in _PARSSOURCE_PAGE_KEYS:
+                continue
+            if isinstance(v, (str, dict, list)):
+                _walk(v, str(k))
+
+    # اگر صفحه وب به اشتباه وارد لیست شد ولی لینک صوتی واقعی داریم، فقط لینک‌های واقعی را نگه می‌داریم
+    direct_found = [x for x in found if x[0] >= 45]
+    final_list = direct_found if direct_found else found
+    final_list.sort(key=lambda x: x[0], reverse=True)
+    audio_urls = [u for _, _, u in final_list]
+    qualities = list(dict.fromkeys([q for _, q, _ in final_list if q]))
+    return audio_urls, qualities, page_url, cover_url
+
+
+def _extract_parssource_link(item):
+    urls, _, _, _ = _collect_parssource_links(item)
+    return urls[0] if urls else ""
+
+
+def search_parssource_music(query, limit=10, page=1, max_results=None):
+    """جست‌وجو در وب‌سرویس آپدیت‌شده Parssource smusic (۲۲۰ هزار+ آهنگ، پشتیبانی از limit، page و همه کیفیت‌ها)."""
+    if not _parssource_ok():
+        return []
+    clean_q = (query or "").strip()
+    if not clean_q:
+        return []
+    eff_limit = max(1, min(20, int(max_results if max_results is not None else limit)))
+    eff_page = max(1, int(page or 1))
+
+    cache_key = (clean_q.lower(), eff_limit, eff_page)
+    cached = _cache_get(_PARSSOURCE_SEARCH_CACHE, cache_key)
+    if cached is not None:
+        return [dict(x) for x in cached]
+
+    qs = urllib.parse.urlencode({"q": clean_q, "limit": eff_limit, "page": eff_page})
+    try:
+        data = _http_get_json(
+            f"{PARSSOURCE_SMUSIC_API}?{qs}",
+            timeout=PARSSOURCE_TIMEOUT,
+            retries=2,
+            proxy_url=_get_parssource_proxy(),
+        )
+        _mark_parssource_ok()
+    except Exception as e:
+        print(f"[Parssource smusic] search failed: {e}", flush=True)
+        _mark_parssource_down(hard=False)
+        return []
+
+    def _find_track_list(obj, depth=0):
+        if depth > 3:
+            return []
+        if isinstance(obj, list):
+            if any(isinstance(el, dict) for el in obj):
+                return obj
+            return []
+        if isinstance(obj, dict):
+            for k in ("results", "data", "items", "songs", "tracks", "musics", "music", "result", "response", "search", "list"):
+                if k in obj:
+                    found_l = _find_track_list(obj[k], depth + 1)
+                    if found_l:
+                        return found_l
+            for v in obj.values():
+                if isinstance(v, (list, dict)):
+                    found_l = _find_track_list(v, depth + 1)
+                    if found_l:
+                        return found_l
+        return []
+
+    items = _find_track_list(data)
+
+    results = []
+    seen_keys = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or item.get("name") or item.get("song") or item.get("track") or item.get("عنوان") or "").strip()
+        artist = item.get("artist") or item.get("singer") or item.get("author") or item.get("خواننده") or ""
+        if isinstance(artist, dict):
+            artist = artist.get("name") or artist.get("title") or ""
+        elif isinstance(artist, list):
+            artist = " & ".join(str(a.get("name") if isinstance(a, dict) else a).strip() for a in artist if a)
+        artist = str(artist).strip()
+
+        if artist and title and artist.lower() not in title.lower():
+            full_title = f"{artist} - {title}".strip(" -")
+        else:
+            full_title = title or artist or clean_q
+
+        audio_urls, qualities, page_url, cover_url = _collect_parssource_links(item)
+        primary_url = audio_urls[0] if audio_urls else ""
+        if not primary_url and not page_url:
+            continue
+
+        dedup_key = primary_url or page_url
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        site_name = (
+            item.get("site") or item.get("source_site") or item.get("website")
+            or item.get("domain") or item.get("source") or ""
+        )
+        if isinstance(site_name, dict):
+            site_name = site_name.get("name") or site_name.get("domain") or ""
+        site_name = str(site_name).strip()
+        if not site_name and (page_url or primary_url):
+            site_name = urllib.parse.urlparse(page_url or primary_url).netloc.replace("www.", "")
+
+        dur_raw = item.get("duration") or item.get("time") or 0
+        duration = 0
+        if isinstance(dur_raw, (int, float)):
+            duration = max(0, int(dur_raw))
+        elif isinstance(dur_raw, str) and ":" in dur_raw:
+            for part in dur_raw.split(":"):
+                if part.strip().isdigit():
+                    duration = duration * 60 + int(part.strip())
+        elif isinstance(dur_raw, str) and dur_raw.strip().isdigit():
+            duration = int(dur_raw.strip())
+
+        results.append({
+            "id": len(results) + 1,
+            "title": full_title,
+            "artist": artist,
+            "track_title": title,
+            "url": primary_url,
+            "alt_urls": audio_urls[1:],
+            "qualities": qualities,
+            "page_url": page_url,
+            "cover": cover_url,
+            "site": site_name,
+            "duration": duration,
+            "source": "Parssource smusic",
+        })
+        if len(results) >= eff_limit:
+            break
+
+    if results:
+        print(f"[Parssource smusic] OK: {len(results)} results for '{clean_q}' (page={eff_page})", flush=True)
+        _cache_set(_PARSSOURCE_SEARCH_CACHE, cache_key, [dict(x) for x in results], ttl=300)
+    else:
+        print(f"[Parssource smusic] 0 parsed results for '{clean_q}' (raw keys={list(data.keys())[:8] if isinstance(data, dict) else type(data).__name__})", flush=True)
+    return results
+
+
+def test_parssource_api(query="محسن چاوشی"):
+    """تست مستقیم و زنده وب‌سرویس apis.parssource.ir/smusic برای عیب‌یابی فوری روی سرور."""
+    t0 = time.monotonic()
+    clean_q = (query or "محسن چاوشی").strip()
+    qs = urllib.parse.urlencode({"q": clean_q, "limit": 5, "page": 1})
+    ep = f"{PARSSOURCE_SMUSIC_API}?{qs}"
+    try:
+        raw = _http_get_json(ep, timeout=PARSSOURCE_TIMEOUT, retries=1, proxy_url=_get_parssource_proxy())
+        ms = int((time.monotonic() - t0) * 1000)
+        parsed = search_parssource_music(clean_q, limit=5, page=1)
+        keys = list(raw.keys())[:8] if isinstance(raw, dict) else [type(raw).__name__]
+        first = parsed[0] if parsed else None
+        return {
+            "ok": True,
+            "ms": ms,
+            "count": len(parsed),
+            "raw_keys": keys,
+            "first_title": first.get("title") if first else "",
+            "first_site": first.get("site") if first else "",
+            "first_qualities": first.get("qualities") if first else [],
+            "first_has_mp3": bool(first and first.get("url")),
+        }
+    except Exception as e:
+        return {"ok": False, "ms": int((time.monotonic() - t0) * 1000), "error": str(e)}
+
+
+def search_8d_music(query, limit=8, page=1):
+    """جست‌وجوی آهنگ برای پخش هشت‌بعدی (اولویت اول: Parssource smusic با پشتیبانی از صفحه‌بندی)."""
+    target = (query or "").strip()
+    if not target:
+        return []
+    res = search_parssource_music(target, limit=limit, page=page)
+    if res:
+        for it in res:
+            it["is_8d"] = True
+        return res
+    for fn in (search_gfw_music, search_youtube_music, search_deezer_music, search_itunes_music):
+        try:
+            items = fn(target, max_results=limit)
+            if items:
+                for it in items:
+                    it["is_8d"] = True
+                return items
+        except Exception:
+            pass
+    return []
+
+
+def download_8d_audio(query_or_url, out_path=None, fallback_query=None, alt_urls=None, page_url=""):
+    """آماده‌سازی نسخه 8D استودیویی با اولویت لینک مستقیم Parssource و تبدیل FFmpeg."""
+    target = (query_or_url or "").strip()
+    if not target and not fallback_query:
+        raise RuntimeError("نام آهنگ یا لینک برای پخش 8D خالی است.")
+
+    src_url = ""
+    title = (fallback_query or target).strip()
+    duration = 0
+    candidate_urls = []
+    eff_page_url = (page_url or "").strip()
+
+    if target.startswith(("http://", "https://")):
+        src_url = target
+        candidate_urls.append(target)
+        for u in (alt_urls or []):
+            u = str(u or "").strip()
+            if u.startswith(("http://", "https://")) and u not in candidate_urls:
+                candidate_urls.append(u)
+    elif _parssource_ok():
+        sm = search_parssource_music(target, limit=3, page=1)
+        if sm:
+            first = sm[0]
+            src_url = first.get("url") or ""
+            title = first.get("title") or title
+            duration = int(first.get("duration") or 0)
+            eff_page_url = eff_page_url or (first.get("page_url") or "")
+            for u in ([src_url] + list(first.get("alt_urls") or [])):
+                u = str(u or "").strip()
+                if u.startswith(("http://", "https://")) and u not in candidate_urls:
+                    candidate_urls.append(u)
+
+    # اولویت ۱: تبدیل با API 8D (اگر لینک مستقیم MP3 داریم و parssource سالم است)
+    if _parssource_ok() and src_url.startswith(("http://", "https://")) and (_RE_DIRECT_AUDIO_EXT.search(src_url.lower()) or "parssource" in src_url.lower()):
+        raw_file = None
+        out_mp3 = None
+        try:
+            ep = f"{PARSSOURCE_8D_API}?url={urllib.parse.quote(src_url, safe='')}"
+            data = _http_get_json(ep, timeout=14, retries=1)
+            dl_url = _extract_media_url(data)
+            if dl_url:
+                sid = _stable_id(dl_url)
+                raw_file = os.path.join(DOWNLOAD_DIR, f"8d_raw_{sid}.mp3")
+                out_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"8d_{sid}.mp3")
+                if _download_binary(dl_url, raw_file, timeout=12, retries=1, max_total_seconds=25):
+                    mp3_8d = convert_video_to_mp3(raw_file, out_mp3)
+                    cleanup_downloads(keep_paths=[mp3_8d])
+                    return {
+                        "title": f"{title} (8D)", "file": mp3_8d, "url": src_url,
+                        "duration": duration or get_audio_duration(mp3_8d), "source": "8D Audio",
+                    }
+        except Exception:
+            pass
+        finally:
+            if raw_file:
+                _safe_remove(raw_file, keep_path=out_mp3)
+
+    # اولویت ۲: دانلود مستقیم هرکدام از کیفیت‌های لینک MP3 (یا استخراج از لینک صفحه) و اعمال افکت 8D با FFmpeg
+    src_file = ""
+    if not candidate_urls and eff_page_url.startswith(("http://", "https://")):
+        try:
+            extracted = _extract_mp3_from_webpage(eff_page_url, timeout=8)
+            if extracted:
+                candidate_urls.append(extracted)
+        except Exception:
+            pass
+
+    for u in candidate_urls:
+        if not (_RE_DIRECT_AUDIO_EXT.search(u.lower()) or "api.gfwdev.ir/music/download/" in u.lower() or "parssource" in u.lower()):
+            continue
+        sid = _stable_id(u)
+        raw_file = os.path.join(DOWNLOAD_DIR, f"sm_raw_{sid}.mp3")
+        headers = {"Referer": eff_page_url} if eff_page_url else None
+        try:
+            if _download_binary(u, raw_file, headers=headers, timeout=12, retries=1, max_total_seconds=25):
+                src_file = raw_file
+                src_url = u
+                break
+        except Exception:
+            _safe_remove(raw_file)
+
+    # اولویت ۳: استفاده از موتور دانلود هوشمند با عنوان آهنگ (نه لینک خراب)
+    if not src_file:
+        dl_term = fallback_query if (target.startswith(("http://", "https://")) and fallback_query and not ("youtube.com/" in target.lower() or "youtu.be/" in target.lower())) else (target or fallback_query)
+        track = download_audio(dl_term, out_path=out_path, fallback_query=fallback_query)
+        src_file = track.get("file") or ""
+        src_url = track.get("url") or src_url
+        title = fallback_query or track.get("title") or title
+        duration = int(track.get("duration") or duration)
+
+    if not src_file or not os.path.exists(src_file):
+        raise RuntimeError("فایل صوتی برای تبدیل به 8D آماده نشد.")
+
+    base, _ = os.path.splitext(src_file)
+    dest_8d = out_path or f"{base}_8d.mp3"
+    if os.path.abspath(dest_8d) == os.path.abspath(src_file):
+        dest_8d = f"{base}_8d.mp3"
+    try:
+        mp3_8d = apply_8d_ffmpeg(src_file, output_file=dest_8d)
+    finally:
+        if os.path.basename(src_file).startswith("sm_raw_"):
+            _safe_remove(src_file, keep_path=dest_8d)
+    cleanup_downloads(keep_paths=[mp3_8d])
+    return {
+        "title": f"{title} (8D)", "file": mp3_8d, "url": src_url,
+        "duration": duration or get_audio_duration(mp3_8d), "source": "8D Audio",
+    }
+
+
+# ==================== موتور پخش رادیو زنده (Radio-Browser + ایستگاه‌های منتخب + بافر دوگانه ضدقفل) ====================
+RADIO_BITRATE = os.getenv("RADIO_BITRATE", "256k").strip() or "256k"
+RADIO_PREBUFFER_KB = max(32, min(512, int(os.getenv("RADIO_PREBUFFER_KB", "160") or 160)))
+RADIO_START_BUFFER_SECONDS = max(15, min(60, int(os.getenv("RADIO_START_BUFFER_SECONDS", "25") or 25)))
+RADIO_BUFFER_SECONDS = max(15, min(120, int(os.getenv("RADIO_BUFFER_SECONDS", "25") or 25)))
+_RADIO_CUSTOM_MIRROR = os.getenv("RADIO_BROWSER_API", "").strip().rstrip("/")
+RADIO_BROWSER_MIRRORS = tuple(
+    dict.fromkeys(
+        ([_RADIO_CUSTOM_MIRROR] if _RADIO_CUSTOM_MIRROR else [])
+        + [
+            "https://de1.api.radio-browser.info",
+            "https://de2.api.radio-browser.info",
+            "https://nl1.api.radio-browser.info",
+            "https://fi1.api.radio-browser.info",
+            "https://at1.api.radio-browser.info",
+            "https://all.api.radio-browser.info",
+        ]
+    )
+)
+
+DEFAULT_RADIO_STATIONS = (
+    {
+        "title": "Radio Paradise • Main Mix",
+        "url": "https://stream.radioparadise.com/mp3-192",
+        "genre": "Pop / Rock / Eclectic",
+        "country": "USA",
+        "bitrate": 192,
+        "keywords": ("paradise", "pop", "rock", "پاپ", "راک", "پارادایس"),
+    },
+    {
+        "title": "Radio Paradise • Mellow Mix",
+        "url": "https://stream.radioparadise.com/mellow-192",
+        "genre": "Chill / Acoustic",
+        "country": "USA",
+        "bitrate": 192,
+        "keywords": ("mellow", "chill", "relax", "آرامش", "چیل", "ملایم"),
+    },
+    {
+        "title": "SomaFM • Groove Salad",
+        "url": "https://ice2.somafm.com/groovesalad-128-mp3",
+        "genre": "Ambient / Chillout",
+        "country": "USA",
+        "bitrate": 128,
+        "keywords": ("groove", "ambient", "chill", "چیل", "آرامش", "بیکلام"),
+    },
+    {
+        "title": "SomaFM • Vaporwaves (Lo-Fi)",
+        "url": "https://ice2.somafm.com/vaporwaves-128-mp3",
+        "genre": "Lo-Fi / Chillwave",
+        "country": "USA",
+        "bitrate": 128,
+        "keywords": ("lofi", "lo-fi", "vaporwave", "لوفای", "لایفای", "مطالعه"),
+    },
+    {
+        "title": "SomaFM • Beat Blender",
+        "url": "https://ice2.somafm.com/beatblender-128-mp3",
+        "genre": "Deep House / Electronic",
+        "country": "USA",
+        "bitrate": 128,
+        "keywords": ("house", "deep", "electronic", "beat", "هاوس", "الکترونیک", "کلاب"),
+    },
+    {
+        "title": "Nightride FM • Synthwave",
+        "url": "https://stream.nightride.fm/nightride.mp3",
+        "genre": "Synthwave / Retrowave",
+        "country": "International",
+        "bitrate": 192,
+        "keywords": ("synthwave", "retrowave", "nightride", "سینث", "شبانه"),
+    },
+    {
+        "title": "Radio Swiss Pop",
+        "url": "https://stream.srg-ssr.ch/m/rsp/mp3_128",
+        "genre": "Pop",
+        "country": "Switzerland",
+        "bitrate": 128,
+        "keywords": ("swiss", "pop", "پاپ", "خارجی"),
+    },
+    {
+        "title": "Radio Swiss Jazz",
+        "url": "https://stream.srg-ssr.ch/m/rsj/mp3_128",
+        "genre": "Jazz",
+        "country": "Switzerland",
+        "bitrate": 128,
+        "keywords": ("jazz", "جاز"),
+    },
+    {
+        "title": "Radio Swiss Classic",
+        "url": "https://stream.srg-ssr.ch/m/rsc_de/mp3_128",
+        "genre": "Classical",
+        "country": "Switzerland",
+        "bitrate": 128,
+        "keywords": ("classic", "classical", "کلاسیک", "پیانو"),
+    },
+    {
+        "title": "SomaFM • DEF CON Radio",
+        "url": "https://ice2.somafm.com/defcon-128-mp3",
+        "genre": "Electronic / Focus",
+        "country": "USA",
+        "bitrate": 128,
+        "keywords": ("defcon", "coding", "focus", "تمرکز", "برنامه نویسی"),
+    },
+)
+
+
+# ==================== کاتالوگ شبکه‌های رادیویی سازگار با آی‌پی Railway (۱۷ شبکه سراسری) ====================
+IRIB_RADIO_CATALOG = (
+    {"id": 1, "title": "رادیو جوان", "slug": "javan", "ch": 12, "kind": "radio", "default_url": "https://rjtvhls.wns.live/hls/stream.m3u8", "aliases": ("جوان", "رایو جوان", "radio javan", "rj", "rjtv", "irib javan"), "rb": ("IRIB Radio Javan", "Radio Javan")},
+    {"id": 2, "title": "رادیو ایران", "slug": "iran", "ch": 11, "kind": "radio", "aliases": ("ایران", "radio iran", "irib iran"), "rb": ("IRIB Radio Iran", "Radio Iran")},
+    {"id": 3, "title": "رادیو ورزش", "slug": "varzesh", "ch": 14, "kind": "radio", "aliases": ("ورزش", "radio varzesh"), "rb": ("IRIB Radio Varzesh", "Radio Varzesh")},
+    {"id": 4, "title": "رادیو سلامت", "slug": "salamat", "ch": 19, "kind": "radio", "aliases": ("سلامت", "radio salamat"), "rb": ("IRIB Radio Salamat", "Radio Salamat")},
+    {"id": 5, "title": "رادیو فرهنگ", "slug": "farhang", "ch": 15, "kind": "radio", "aliases": ("فرهنگ", "radio farhang"), "rb": ("IRIB Radio Farhang", "Radio Farhang")},
+    {"id": 6, "title": "رادیو معارف", "slug": "maaref", "ch": 16, "kind": "radio", "aliases": ("معارف", "radio maaref"), "rb": ("IRIB Radio Maaref", "Radio Maaref")},
+    {"id": 7, "title": "رادیو پیام", "slug": "payam", "ch": 13, "kind": "radio", "aliases": ("پیام", "radio payam"), "rb": ("IRIB Radio Payam", "Radio Payam")},
+    {"id": 8, "title": "رادیو اقتصاد", "slug": "eghtesad", "ch": 18, "kind": "radio", "aliases": ("اقتصاد", "radio eghtesad"), "rb": ("IRIB Radio Eghtesad", "Radio Eghtesad")},
+    {"id": 9, "title": "رادیو آوا", "slug": "ava", "ch": 22, "kind": "radio", "aliases": ("آوا", "اوا", "radio ava"), "rb": ("IRIB Radio Ava", "Radio Ava")},
+    {"id": 10, "title": "رادیو صبا", "slug": "saba", "ch": 24, "kind": "radio", "aliases": ("صبا", "radio saba"), "rb": ("IRIB Radio Saba", "Radio Saba")},
+    {"id": 11, "title": "رادیو قرآن", "slug": "quran", "ch": 17, "kind": "radio", "aliases": ("قرآن", "قران", "radio quran"), "rb": ("IRIB Radio Quran", "Radio Quran")},
+    {"id": 12, "title": "رادیو نمایش", "slug": "namayesh", "ch": 23, "kind": "radio", "aliases": ("نمایش", "radio namayesh"), "rb": ("IRIB Radio Namayesh", "Radio Namayesh")},
+    {"id": 13, "title": "رادیو تهران", "slug": "tehran", "ch": 20, "kind": "radio", "aliases": ("تهران", "radio tehran"), "rb": ("IRIB Radio Tehran", "Radio Tehran")},
+    {"id": 14, "title": "رادیو گفتگو", "slug": "goftogoo", "ch": 21, "kind": "radio", "aliases": ("گفتگو", "گفت و گو", "گفت‌وگو", "radio goftogoo"), "rb": ("IRIB Radio Goftogoo", "Radio Goftogoo")},
+    {"id": 15, "title": "رادیو ترتیل", "slug": "tartil", "ch": 26, "kind": "radio", "aliases": ("ترتیل", "radio tartil"), "rb": ("IRIB Radio Tartil", "Radio Tartil")},
+    {"id": 16, "title": "رادیو تلاوت", "slug": "telavat", "ch": 25, "kind": "radio", "aliases": ("تلاوت", "radio telavat"), "rb": ("IRIB Radio Telavat", "Radio Telavat")},
+    {"id": 17, "title": "رادیو مقاومت", "slug": "moghavemat", "ch": 27, "kind": "radio", "aliases": ("مقاومت", "radio moghavemat"), "rb": ("IRIB Radio Moghavemat", "Moghavemat")},
+)
+
+# ==================== کاتالوگ دائمی ۲۰ ایستگاه موزیک فارسی (ثابت در سورس و مقاوم در برابر ری‌دیپلوی) ====================
+NEDXCO_RADIO_CATALOG = (
+    {"id": 18, "title": "رادیو هایده", "url": "https://radio.nedxco.ir:8443/hayedeh.mp3", "genre": "موزیک فارسی 🎵", "aliases": ("هایده", "hayedeh", "radio hayedeh")},
+    {"id": 19, "title": "رادیو سپهر خلسه", "url": "https://radio.nedxco.ir:8443/sepehrkhalse.mp3", "genre": "رپ فارسی 🎤", "aliases": ("سپهر خلسه", "خلسه", "sepehr khalse", "khalse", "sepehrkhalse")},
+    {"id": 20, "title": "رادیو سامی لون", "url": "https://radio.nedxco.ir:8443/samilone.mp3", "genre": "رپ فارسی 🎤", "aliases": ("سامی لون", "سمی لون", "سامی لوان", "sami low", "samilone")},
+    {"id": 21, "title": "رادیو کچی بیتز", "url": "https://radio.nedxco.ir:8443/catchybeatz.mp3", "genre": "رپ فارسی 🎤", "aliases": ("کچی بیتز", "کچی", "catchybeatz", "catchy beatz")},
+    {"id": 22, "title": "رادیو حسام تیم", "url": "https://radio.nedxco.ir:8443/hesamtiem.mp3", "genre": "رپ فارسی 🎤", "aliases": ("حسام تیم", "hesam tiem", "hesamtiem")},
+    {"id": 23, "title": "رادیو شایان یو", "url": "https://radio.nedxco.ir:8443/shayanyo.mp3", "genre": "رپ فارسی 🎤", "aliases": ("شایان یو", "shayanyo", "shayan yo")},
+    {"id": 24, "title": "رادیو رضا پیشرو", "url": "https://radio.nedxco.ir:8443/rezapishro.mp3", "genre": "رپ فارسی 🎤", "aliases": ("رضا پیشرو", "پیشرو", "reza pishro", "pishro", "rezapishro")},
+    {"id": 25, "title": "رادیو بیگ شگی", "url": "https://radio.nedxco.ir:8443/bigshaggy.mp3", "genre": "رپ فارسی 🎤", "aliases": ("بیگ شگی", "شگی", "big shaggy", "bigshaggy")},
+    {"id": 26, "title": "رادیو مهیار", "url": "https://radio.nedxco.ir:8443/Mahyar.mp3", "genre": "رپ فارسی 🎤", "aliases": ("مهیار", "mahyar", "radio mahyar")},
+    {"id": 27, "title": "رادیو گاد پوری", "url": "https://radio.nedxco.ir:8443/GodPoori.mp3", "genre": "رپ فارسی 🎤", "aliases": ("گاد پوری", "پوری", "godpoori", "god poori", "poori")},
+    {"id": 28, "title": "رادیو تی ام بکس", "url": "https://radio.nedxco.ir:8443/TmBax.mp3", "genre": "پاپ / هیپ‌هاپ 🎵", "aliases": ("تی ام بکس", "تی‌ام بکس", "tmbax", "tm bax")},
+    {"id": 29, "title": "رادیو هیپاپولوژیست", "url": "https://radio.nedxco.ir:8443/hipapologist.mp3", "genre": "رپ فارسی 🎤", "aliases": ("هیپاپولوژیست", "هیپ هاپولوژیست", "hipapologist", "hiphopologist")},
+    {"id": 30, "title": "رادیو آهنگ‌های قدیمی", "url": "https://radio.nedxco.ir:8443/old.mp3", "genre": "قدیمی / نوستالژی 📻", "aliases": ("آهنگ های قدیمی", "آهنگ‌های قدیمی", "قدیمی", "نوستالژی", "old", "radio old")},
+    {"id": 31, "title": "رادیو رپ", "url": "https://radio.nedxco.ir:8443/Rap.mp3", "genre": "رپ فارسی 🎤", "aliases": ("رپ", "رپ فارسی", "rap", "radio rap")},
+    {"id": 32, "title": "رادیو اصل رپ", "url": "https://radio.nedxco.ir:8443/aslerap.mp3", "genre": "رپ فارسی 🎤", "aliases": ("اصل رپ", "aslerap", "asl rap")},
+    {"id": 33, "title": "رادیو پوریا پوتک", "url": "https://radio.nedxco.ir:8443/Pouria-Putak.mp3", "genre": "رپ فارسی 🎤", "aliases": ("پوریا پوتک", "پوتک", "pouria putak", "putak", "pouriaputak")},
+    {"id": 34, "title": "رادیو امیر تتلو", "url": "https://radio.nedxco.ir:8443/amirtataloo.mp3", "genre": "موزیک فارسی 🎵", "aliases": ("امیر تتلو", "تتلو", "amir tataloo", "tataloo", "amirtataloo")},
+    {"id": 39, "title": "رادیو مافا", "url": "https://radio.nedxco.ir:8443/amirtataloo.mp3", "genre": "موزیک فارسی 🎵", "aliases": ("مافا", "radio mafa", "mafa")},
+    {"id": 35, "title": "رادیو فاما ریمیکس", "url": "https://radio.nedxco.ir:8443/Fama-Remix.mp3", "genre": "ریمیکس 🎧", "aliases": ("فاما ریمیکس", "فاما", "fama remix", "fama")},
+    {"id": 36, "title": "رادیو رپ ریمیکس", "url": "https://radio.nedxco.ir:8443/Rap-Remix.mp3", "genre": "ریمیکس رپ 🎧", "aliases": ("رپ ریمیکس", "ریمیکس رپ", "rap remix")},
+    {"id": 37, "title": "رادیو دپ", "url": "https://radio.nedxco.ir:8443/Dep.mp3", "genre": "دپ / احساسی 🎵", "aliases": ("دپ", "غمگین", "dep", "radio dep")},
+    {"id": 38, "title": "رادیو پاپ", "url": "https://radio.nedxco.ir:8443/pop.mp3", "genre": "پاپ 🎵", "aliases": ("پاپ", "pop", "radio pop")},
+)
+
+_IRANSEDA_DIR_CACHE = {"exp": 0.0, "by_norm": {}, "by_ch": {}}
+_IRANSEDA_STREAM_CACHE = {}
+_RB_IR_POOL_CACHE = {"exp": 0.0, "items": []}
+
+
+def _norm_fa_radio(text):
+    s = str(text or "").strip().lower()
+    s = s.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹يك‌", "0123456789یک "))
+    s = s.replace("آ", "ا").replace("أ", "ا").replace("إ", "ا").replace("ة", "ه").replace("ؤ", "و")
+    s = re.sub(r"[()\[\]«»ـ\-_.:،,/]+", " ", s)
+    return _RE_MULTI_SPACE.sub(" ", s).strip()
+
+
+def _get_radio_proxy():
+    """پروکسی اختصاصی رادیو ایران (برای عبور از محدودیت IP خارج از کشور روی ایران‌صدا در Railway)."""
+    return (os.getenv("RADIO_PROXY") or os.getenv("IRAN_PROXY") or "").strip()
+
+
+def _is_irib_host(url):
+    low = str(url or "").lower()
+    return any(h in low for h in ("iranseda.ir", "irib.ir", "telewebion.com", "sepehr.ir", "sedasima"))
+
+
+def _build_radio_headers(url, extra=None):
+    headers = {
+        "User-Agent": UA_DESKTOP,
+        "Accept": "*/*",
+        "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
+        "Connection": "close",
+    }
+    if _is_irib_host(url):
+        headers["Referer"] = "https://radio.iranseda.ir/"
+        headers["Origin"] = "https://radio.iranseda.ir"
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _urlopen_radio(req_or_url, timeout=6):
+    """باز کردن لینک رادیو با پشتیبانی خودکار از SSL سایت‌های ایرانی و پروکسی اختیاری."""
+    proxy = _get_radio_proxy()
+    try:
+        return _open_url_smart(req_or_url, timeout=timeout, ctx=None, proxy_url=proxy)
+    except (urllib.error.URLError, ssl.SSLError, OSError) as e:
+        err_low = str(e).lower()
+        if any(k in err_low for k in ("certificate_verify_failed", "ssl", "cert", "tls")):
+            ctx = ssl._create_unverified_context()
+            return _open_url_smart(req_or_url, timeout=timeout, ctx=ctx, proxy_url=proxy)
+        raise
+
+
+def _load_env_irib_stream_map():
+    """خواندن نقشه اختیاری لینک‌های مستقیم از متغیر محیطی IRIB_STREAM_MAP (JSON)."""
+    raw = (os.getenv("IRIB_STREAM_MAP") or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return {_norm_fa_radio(k): str(v).strip() for k, v in parsed.items() if str(v or "").strip().startswith(("http://", "https://"))}
+    except Exception:
+        pass
+    return {}
+
+
+def get_irib_radio_catalog(custom_stations=None, category="all"):
+    """فهرست کامل ۱۰۴ ایستگاه رادیو و رادیو نما (به‌همراه ایستگاه‌های سفارشی اضافه)."""
+    custom_override = {}
+    extra_custom = []
+    for st in (custom_stations or []):
+        if not isinstance(st, dict):
+            continue
+        name = (st.get("name") or st.get("title") or "").strip()
+        url = _sanitize_http_url(st.get("url") or "")
+        if not name or not url:
+            continue
+        norm_n = _norm_fa_radio(name)
+        custom_override[norm_n] = url
+        extra_custom.append((norm_n, name, url))
+
+    env_map = _load_env_irib_stream_map()
+    matched_custom_norms = set()
+    results = []
+
+    for item in IRIB_RADIO_CATALOG:
+        if category == "nama" and item["kind"] != "nama":
+            continue
+        if category == "provincial" and not (18 <= item["id"] <= 50):
+            continue
+        if category == "national" and item["id"] > 17:
+            continue
+
+        norm_title = _norm_fa_radio(item["title"])
+        direct_url = custom_override.get(norm_title) or env_map.get(norm_title) or env_map.get(str(item["id"])) or ""
+        if norm_title in custom_override:
+            matched_custom_norms.add(norm_title)
+        if not direct_url:
+            for al in item.get("aliases", ()):
+                na = _norm_fa_radio(al)
+                if na in custom_override:
+                    direct_url = custom_override[na]
+                    matched_custom_norms.add(na)
+                    break
+                if na in env_map:
+                    direct_url = env_map[na]
+                    break
+        if not direct_url:
+            direct_url = (item.get("default_url") or "").strip()
+
+        results.append({
+            "id": item["id"],
+            "irib_id": item["id"],
+            "title": item["title"],
+            "slug": item["slug"],
+            "ch": item["ch"],
+            "kind": item["kind"],
+            "aliases": item.get("aliases", ()),
+            "rb": item.get("rb", ()),
+            "url": direct_url,
+            "duration": 0,
+            "source": "IRIB Radio",
+            "is_radio": True,
+            "is_irib": True,
+            "genre": "رادیو نما 📺" if item["kind"] == "nama" else "صداوسیما 🇮🇷",
+            "country": "Iran",
+            "bitrate": 128,
+        })
+
+    if category == "all":
+        matched_urls = {r.get("url") for r in results if r.get("url")}
+        next_id = len(IRIB_RADIO_CATALOG) + 1
+        for item in NEDXCO_RADIO_CATALOG:
+            norm_title = _norm_fa_radio(item["title"])
+            direct_url = custom_override.get(norm_title) or ""
+            if norm_title in custom_override:
+                matched_custom_norms.add(norm_title)
+            if not direct_url:
+                for al in item.get("aliases", ()):
+                    na = _norm_fa_radio(al)
+                    if na in custom_override:
+                        direct_url = custom_override[na]
+                        matched_custom_norms.add(na)
+                        break
+            final_url = direct_url or item["url"]
+            matched_urls.add(final_url)
+            matched_urls.add(item["url"])
+            results.append({
+                "id": next_id,
+                "title": item["title"],
+                "aliases": item.get("aliases", ()),
+                "url": final_url,
+                "duration": 0,
+                "source": "Radio",
+                "is_radio": True,
+                "is_irib": False,
+                "genre": item.get("genre") or "موزیک فارسی 🎵",
+                "country": "Iran",
+                "bitrate": 256,
+            })
+            next_id += 1
+
+        for norm_n, name, url in extra_custom:
+            if norm_n in matched_custom_norms or url in matched_urls:
+                continue
+            matched_urls.add(url)
+            results.append({
+                "id": next_id,
+                "title": name,
+                "url": url,
+                "duration": 0,
+                "source": "Radio",
+                "is_radio": True,
+                "is_irib": False,
+                "genre": "سفارشی ⭐",
+                "country": "",
+                "bitrate": 0,
+            })
+            next_id += 1
+
+    return results
+
+
+def get_irib_station_by_id(station_id, custom_stations=None):
+    try:
+        sid = int(station_id)
+    except (TypeError, ValueError):
+        return None
+    for st in get_irib_radio_catalog(custom_stations=custom_stations, category="all"):
+        if st["id"] == sid:
+            return st
+    return None
+
+
+def match_irib_stations(query, custom_stations=None, max_results=10):
+    """تطبیق هوشمند نام فارسی/انگلیسی یا شماره با کاتالوگ ۱۰۴ شبکه رادیو و رادیو نما."""
+    q_raw = (query or "").strip()
+    if not q_raw:
+        return []
+    q_norm = _norm_fa_radio(q_raw)
+    q_no_prefix = re.sub(r"^(?:رادیو\s+نمای|رادیو|نمای)\s+", "", q_norm).strip()
+    wants_nama = ("نما" in q_norm)
+
+    scored = []
+    for st in get_irib_radio_catalog(custom_stations=custom_stations, category="all"):
+        t_norm = _norm_fa_radio(st["title"])
+        t_no_prefix = re.sub(r"^(?:رادیو\s+نمای|رادیو|نمای)\s+", "", t_norm).strip()
+        is_nama = st.get("kind") == "nama"
+        aliases = [_norm_fa_radio(a) for a in st.get("aliases", ())]
+
+        score = 0
+        if q_norm == t_norm:
+            score = 1000
+        elif q_norm in aliases:
+            score = 920
+        elif q_no_prefix and q_no_prefix == t_no_prefix:
+            score = 880 if (wants_nama == is_nama) else 720
+        elif t_norm.startswith(q_norm):
+            score = 800
+        elif q_norm in t_norm:
+            score = 700
+        elif any(q_norm in a or a == q_no_prefix for a in aliases if a):
+            score = 640
+        elif q_no_prefix and len(q_no_prefix) >= 2 and q_no_prefix in t_no_prefix:
+            score = 580
+
+        if score > 0:
+            if wants_nama and is_nama:
+                score += 120
+            elif (not wants_nama) and (not is_nama):
+                score += 90
+            scored.append((score, -int(st["id"]), st))
+
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [st for _, _, st in scored[: int(max_results)]]
+
+
+def _extract_stream_urls_from_html(page_html, base_url=""):
+    """استخراج تمام لینک‌های زنده .m3u8 / .mp3 / .aac از HTML یا JS صفحات رسمی ایران‌صدا."""
+    text = str(page_html or "").replace("\\/", "/")
+    raw_links = re.findall(
+        r"""(?:https?:)?//[^\s"'<>\\]+\.(?:m3u8|mp3|aac|ogg)(?:\?[^\s"'<>\\]*)?""",
+        text,
+        re.I,
+    )
+    found, seen = [], set()
+    for raw in raw_links:
+        link = html.unescape(raw).strip()
+        if link.startswith("//"):
+            link = "https:" + link
+        if not link.startswith(("http://", "https://")) or link in seen:
+            continue
+        low = link.lower()
+        if any(bad in low for bad in (".js", ".css", "promo", "teaser", "ad.", "logo")):
+            continue
+        seen.add(link)
+        found.append(link)
+    return found
+
+
+def _fetch_iranseda_directory():
+    """دریافت و کش ۳۰ دقیقه‌ای فهرست زنده کانال‌های رسمی از صفحات ایران‌صدا."""
+    now = time.time()
+    with _STATE_LOCK:
+        if _IRANSEDA_DIR_CACHE["exp"] > now:
+            return _IRANSEDA_DIR_CACHE["by_norm"], _IRANSEDA_DIR_CACHE["by_ch"]
+
+    by_norm, by_ch = {}, {}
+    headers = {"User-Agent": UA_DESKTOP, "Accept-Encoding": "gzip", "Accept-Language": "fa-IR,fa;q=0.9"}
+    for page_url in (
+        "https://radio.iranseda.ir/",
+        "https://radio.iranseda.ir/live/",
+        "https://radio.iranseda.ir/RadioNama/",
+    ):
+        try:
+            req = urllib.request.Request(page_url, headers=headers)
+            with _urlopen_radio(req, timeout=5) as resp:
+                phtml = _read_http_text(resp)
+            # استخراج لینک‌های کانال شامل ch=XX و عنوان فارسی آن‌ها
+            for m in re.finditer(r'href=["\']([^"\']*?(?:ch|CH)=(\d+)[^"\']*)["\'][^>]*>(.*?)</a>', phtml, re.I | re.S):
+                ch_num = int(m.group(2))
+                title_txt = _strip_tags(m.group(3))
+                norm_t = _norm_fa_radio(title_txt)
+                if norm_t:
+                    by_norm[norm_t] = ch_num
+                by_ch.setdefault(ch_num, set())
+            # استخراج هرگونه لینک مستقیم m3u8/mp3 جاسازی‌شده در JSON صفحه
+            for stream_u in _extract_stream_urls_from_html(phtml, base_url=page_url):
+                by_ch.setdefault(0, set()).add(stream_u)
+        except Exception:
+            continue
+
+    with _STATE_LOCK:
+        _IRANSEDA_DIR_CACHE["exp"] = now + 1800
+        _IRANSEDA_DIR_CACHE["by_norm"] = by_norm
+        _IRANSEDA_DIR_CACHE["by_ch"] = by_ch
+    return by_norm, by_ch
+
+
+def _fetch_iranseda_player_streams(ch_num):
+    """استخراج لینک زنده (HLS/MP3) از صفحه رسمی پخش‌کننده ایران‌صدا برای یک کانال."""
+    if not ch_num or int(ch_num) <= 0:
+        return []
+    key = ("ch", int(ch_num))
+    cached = _cache_get(_IRANSEDA_STREAM_CACHE, key)
+    if cached is not None:
+        return [u for u in cached if not is_radio_url_dead(u)]
+
+    headers = {"User-Agent": UA_DESKTOP, "Accept-Encoding": "gzip", "Accept-Language": "fa-IR,fa;q=0.9"}
+    urls, seen = [], set()
+    for ep in (
+        f"https://player.iranseda.ir/live-player/?VALID=TRUE&ch={int(ch_num)}",
+        f"https://radio.iranseda.ir/live/?VALID=TRUE&ch={int(ch_num)}",
+    ):
+        try:
+            req = urllib.request.Request(ep, headers=headers)
+            with _urlopen_radio(req, timeout=5) as resp:
+                phtml = _read_http_text(resp)
+            for u in _extract_stream_urls_from_html(phtml, base_url=ep):
+                if u not in seen and not is_radio_url_dead(u):
+                    seen.add(u)
+                    urls.append(u)
+            if urls:
+                break
+        except Exception:
+            continue
+
+    if urls:
+        _cache_set(_IRANSEDA_STREAM_CACHE, key, list(urls), ttl=900)
+    return urls
+
+
+_PUBLIC_IR_M3U_CACHE = {"exp": 0.0, "items": []}
+_PUBLIC_IR_M3U_SOURCES = (
+    "https://iptv-org.github.io/iptv/countries/ir.m3u",
+    "https://iptv-org.github.io/iptv/categories/radio.m3u",
+)
+
+
+def _parse_m3u_entries(text):
+    """استخراج زوج‌های (عنوان، لینک) از فایل‌های عمومی M3U."""
+    entries = []
+    cur_title = ""
+    for raw_ln in str(text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("#EXTINF:"):
+            cur_title = ln.rsplit(",", 1)[-1].strip() if "," in ln else ""
+            m_tvg = re.search(r'tvg-name="([^"]+)"', ln, re.I)
+            if m_tvg and not cur_title:
+                cur_title = m_tvg.group(1).strip()
+        elif not ln.startswith("#") and ln.startswith(("http://", "https://")):
+            entries.append({"title": cur_title, "url": ln})
+            cur_title = ""
+    return entries
+
+
+def _get_public_iran_m3u_pool():
+    """کش ۶۰ دقیقه‌ای آینه‌های عمومی بدون تحریم از مخازن M3U روی GitHub Pages (قابل‌دسترس بدون پروکسی)."""
+    now = time.time()
+    with _STATE_LOCK:
+        if _PUBLIC_IR_M3U_CACHE["exp"] > now and _PUBLIC_IR_M3U_CACHE["items"]:
+            return list(_PUBLIC_IR_M3U_CACHE["items"])
+
+    pool, seen = [], set()
+    headers = {"User-Agent": UA_DESKTOP, "Accept-Encoding": "gzip"}
+    for src_u in _PUBLIC_IR_M3U_SOURCES:
+        try:
+            req = urllib.request.Request(src_u, headers=headers)
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                txt = _read_http_text(resp)
+            for item in _parse_m3u_entries(txt):
+                u = item.get("url") or ""
+                if not u or u in seen or is_radio_url_dead(u):
+                    continue
+                # در لیست سراسری radio.m3u فقط ایستگاه‌های مرتبط با ایران/فارسی را نگه می‌داریم
+                if "categories/radio.m3u" in src_u:
+                    hay = (item.get("title", "") + " " + u).lower()
+                    if not any(k in hay for k in ("irib", "iran", "persian", "farsi", "tehran", "javan", "varzesh", "quran", "رادیو", "ایران")):
+                        continue
+                seen.add(u)
+                pool.append(item)
+        except Exception:
+            continue
+
+    with _STATE_LOCK:
+        _PUBLIC_IR_M3U_CACHE["exp"] = now + 3600
+        _PUBLIC_IR_M3U_CACHE["items"] = list(pool)
+    return pool
+
+
+def _get_rb_iran_pool():
+    """کش ۱۵ دقیقه‌ای لیست کامل ایستگاه‌های زنده ایران و فارسی از Radio-Browser (بدون نیاز به پروکسی)."""
+    now = time.time()
+    with _STATE_LOCK:
+        if _RB_IR_POOL_CACHE["exp"] > now and _RB_IR_POOL_CACHE["items"]:
+            return list(_RB_IR_POOL_CACHE["items"])
+
+    pool, seen = [], set()
+    for kwargs in ({"countrycode": "IR"}, {"language": "persian"}, {"query": "IRIB"}):
+        try:
+            for item in search_radio_browser(max_results=80, **kwargs):
+                u = item.get("url")
+                if u and u not in seen and not is_radio_url_dead(u):
+                    seen.add(u)
+                    pool.append(item)
+        except Exception:
+            continue
+
+    with _STATE_LOCK:
+        _RB_IR_POOL_CACHE["exp"] = now + 900
+        _RB_IR_POOL_CACHE["items"] = list(pool)
+    return pool
+
+
+def resolve_irib_station_urls(station, custom_stations=None):
+    """گردآوری و اولویت‌بندی تمام لینک‌های زنده قابل‌اتصال برای یک ایستگاه از لیست ۱۰۴ شبکه صداوسیما."""
+    if not isinstance(station, dict):
+        return []
+    urls, seen = [], set()
+
+    def _push(u):
+        u = _sanitize_http_url(u)
+        if u.startswith(("http://", "https://")) and u not in seen and not is_radio_url_dead(u):
+            seen.add(u)
+            urls.append(u)
+
+    # ۱) لینک سفارشی یا IRIB_STREAM_MAP
+    _push(station.get("url"))
+
+    # ۲) جست‌وجوی داینامیک در Radio-Browser (آینه‌های جهانی بدون محدودیت IP خارج از کشور)
+    rb_queries = list(station.get("rb") or ())
+    slug = (station.get("slug") or "").strip().lower()
+    title_norm = _norm_fa_radio(station.get("title") or "")
+    title_core = re.sub(r"^(?:رادیو\s+نمای|رادیو|نمای)\s+", "", title_norm).strip()
+    rb_pool = _get_rb_iran_pool()
+    rb_tokens = [t.lower() for t in rb_queries if t] + ([f"radio {slug}", f"radio-{slug}", f"/{slug}"] if slug else [])
+
+    # اولویت اول: آینه‌های غیر iranseda (معمولاً بدون محدودیت IP روی Railway)
+    global_mirrors, ir_mirrors = [], []
+    for item in rb_pool:
+        hay = (item.get("title", "") + " " + item.get("genre", "") + " " + item.get("url", "")).lower()
+        hay_fa = _norm_fa_radio(item.get("title", ""))
+        matched = (
+            any(tok in hay for tok in rb_tokens)
+            or (title_norm and title_norm in hay_fa)
+            or (title_core and len(title_core) >= 3 and title_core in hay_fa)
+        )
+        if matched:
+            u = item.get("url") or ""
+            if _is_irib_host(u):
+                ir_mirrors.append(u)
+            else:
+                global_mirrors.append(u)
+
+    for u in global_mirrors:
+        _push(u)
+
+    # ۳) تطبیق با آینه‌های عمومی M3U روی GitHub Pages (بدون نیاز به پروکسی)
+    m3u_pool = _get_public_iran_m3u_pool()
+    for item in m3u_pool:
+        hay = (item.get("title", "") + " " + item.get("url", "")).lower()
+        hay_fa = _norm_fa_radio(item.get("title", ""))
+        if (
+            any(tok in hay for tok in rb_tokens)
+            or (title_norm and title_norm in hay_fa)
+            or (title_core and len(title_core) >= 3 and title_core in hay_fa)
+        ):
+            _push(item.get("url"))
+
+    for u in ir_mirrors:
+        _push(u)
+
+    # جست‌وجوی مستقیم با نام انگلیسی اختصاصی در Radio-Browser اگر هنوز لینک کافی نداریم
+    if len(urls) < 2 and rb_queries:
+        for rq in rb_queries[:2]:
+            try:
+                for item in search_radio_browser(query=rq, max_results=5):
+                    _push(item.get("url"))
+            except Exception:
+                pass
+
+    # ۴) استخراج زنده از صفحه پخش‌کننده رسمی ایران‌صدا (با SSL خودکار و Referer رسمی)
+    ch_num = int(station.get("ch") or 0)
+    if not ch_num:
+        by_norm, _ = _fetch_iranseda_directory()
+        ch_num = by_norm.get(title_norm, 0)
+        if not ch_num:
+            for al in station.get("aliases", ()):
+                ch_num = by_norm.get(_norm_fa_radio(al), 0)
+                if ch_num:
+                    break
+    if ch_num:
+        for u in _fetch_iranseda_player_streams(ch_num):
+            _push(u)
+
+    # ۵) آدرس‌های استاندارد HLS صداوسیما / ایران‌صدا (همراه با CDNهای جایگزین)
+    if slug:
+        is_nama = station.get("kind") == "nama"
+        cdn_cands = []
+        if is_nama:
+            cdn_cands.extend([
+                f"https://s0.cdn1.iranseda.ir/liveedge/radionama-{slug}/playlist.m3u8",
+                f"https://s1.cdn1.iranseda.ir/liveedge/radionama-{slug}/playlist.m3u8",
+                f"https://s0.cdn2.iranseda.ir/liveedge/radionama-{slug}/playlist.m3u8",
+                f"https://s0.cdn1.iranseda.ir/liveedge/nama-{slug}/playlist.m3u8",
+            ])
+        cdn_cands.extend([
+            f"https://s0.cdn1.iranseda.ir/liveedge/radio-{slug}/playlist.m3u8",
+            f"https://s1.cdn1.iranseda.ir/liveedge/radio-{slug}/playlist.m3u8",
+            f"https://s0.cdn2.iranseda.ir/liveedge/radio-{slug}/playlist.m3u8",
+            f"https://live.iranseda.ir/hls/radio-{slug}/index.m3u8",
+        ])
+        for cu in cdn_cands:
+            _push(cu)
+
+    return urls
+
+
+def test_irib_station_connectivity(station, custom_stations=None):
+    """تست مستقیم اتصال بدون پروکسی به تمام لینک‌های کاندیدای یک ایستگاه برای عیب‌یابی فوری."""
+    urls = resolve_irib_station_urls(station, custom_stations=custom_stations)
+    report = []
+    working_url = ""
+    for u in urls[:8]:
+        t0 = time.monotonic()
+        host = urllib.parse.urlparse(u).netloc
+        try:
+            res = resolve_radio_stream(u, timeout=5)
+            ms = int((time.monotonic() - t0) * 1000)
+            working_url = res.get("url") or u
+            report.append(f"✅ {host} ({ms}ms)")
+            break
+        except Exception as e:
+            ms = int((time.monotonic() - t0) * 1000)
+            report.append(f"✕ {host} ({ms}ms): {str(e)[:80]}")
+    return {"working_url": working_url, "total_candidates": len(urls), "details": report}
+
+
+_RADIO_GENRE_ALIASES = {
+    "جوان": ("javan", "IR"),
+    "رادیو جوان": ("javan", "IR"),
+    "ایرانی": ("persian", "IR"),
+    "فارسی": ("persian", "IR"),
+    "ایران": ("persian", "IR"),
+    "پاپ": ("pop", None),
+    "رپ": ("rap", None),
+    "هیپ هاپ": ("hiphop", None),
+    "سنتی": ("persian", "IR"),
+    "لوفای": ("lofi", None),
+    "لایفای": ("lofi", None),
+    "چیل": ("chill", None),
+    "آرامش": ("chillout", None),
+    "بیکلام": ("instrumental", None),
+    "کلاسیک": ("classical", None),
+    "جاز": ("jazz", None),
+    "راک": ("rock", None),
+    "الکترونیک": ("electronic", None),
+    "هاوس": ("house", None),
+    "ترنس": ("trance", None),
+    "تکنو": ("techno", None),
+    "قرآن": ("quran", None),
+    "قران": ("quran", None),
+    "ورزشی": ("sport", None),
+    "خبری": ("news", None),
+    "خبر": ("news", None),
+    "ترکی": ("turkish", "TR"),
+    "عربی": ("arabic", None),
+}
+
+
+def mark_radio_url_dead(url, cooldown_sec=900):
+    """ثبت موقت ایستگاه‌های دارای خطای DNS یا قطعی برای جلوگیری از تکرار خطا."""
+    u = str(url or "").strip()
+    if not u:
+        return
+    with _STATE_LOCK:
+        _RADIO_DEAD_URL_COOLDOWN[u] = time.time() + max(60, int(cooldown_sec))
+
+
+def is_radio_url_dead(url):
+    u = str(url or "").strip()
+    if not u:
+        return False
+    now = time.time()
+    with _STATE_LOCK:
+        exp = _RADIO_DEAD_URL_COOLDOWN.get(u, 0.0)
+        if exp > now:
+            return True
+        if exp:
+            _RADIO_DEAD_URL_COOLDOWN.pop(u, None)
+    return False
+
+
+def get_builtin_radio_stations(custom_stations=None):
+    """فهرست ایستگاه‌های سفارشی ذخیره‌شده + ایستگاه‌های منتخب داخلی."""
+    results = []
+    seen = set()
+    for st in (custom_stations or []):
+        if not isinstance(st, dict):
+            continue
+        url = _sanitize_http_url(st.get("url") or "")
+        name = (st.get("name") or st.get("title") or "").strip()
+        if not url or not name or url in seen:
+            continue
+        seen.add(url)
+        results.append({
+            "id": len(results) + 1,
+            "title": name,
+            "url": url,
+            "duration": 0,
+            "source": "Radio",
+            "is_radio": True,
+            "genre": st.get("genre") or "سفارشی ⭐",
+            "country": st.get("country") or "",
+            "bitrate": int(st.get("bitrate") or 0),
+        })
+    for st in DEFAULT_RADIO_STATIONS:
+        url = st["url"]
+        if url in seen:
+            continue
+        seen.add(url)
+        results.append({
+            "id": len(results) + 1,
+            "title": st["title"],
+            "url": url,
+            "duration": 0,
+            "source": "Radio",
+            "is_radio": True,
+            "genre": st.get("genre") or "Radio",
+            "country": st.get("country") or "",
+            "bitrate": int(st.get("bitrate") or 0),
+        })
+    return results
+
+
+def _format_rb_station(item, next_id):
+    if not isinstance(item, dict):
+        return None
+    url = (item.get("url_resolved") or item.get("url") or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return None
+    name = _RE_MULTI_SPACE.sub(" ", str(item.get("name") or "")).strip()
+    if not name:
+        return None
+    tags = [t.strip() for t in str(item.get("tags") or "").split(",") if t.strip()][:3]
+    genre = " / ".join(tags) if tags else "Radio"
+    return {
+        "id": next_id,
+        "title": name[:90],
+        "url": url,
+        "duration": 0,
+        "source": "Radio",
+        "is_radio": True,
+        "genre": genre[:60],
+        "country": (item.get("country") or item.get("countrycode") or "").strip()[:30],
+        "bitrate": int(item.get("bitrate") or 0),
+    }
+
+
+def search_radio_browser(query="", max_results=8, language=None, countrycode=None, tag=None):
+    """جست‌وجوی زنده و سریع در دیتابیس جهانی Radio-Browser با Failover و حذف ایستگاه‌های قطع‌شده."""
+    params = {
+        "hidebroken": "true",
+        "order": "clickcount",
+        "reverse": "true",
+        "limit": str(max(1, min(120, int(max_results) * 2))),
+    }
+    if query:
+        params["name"] = str(query).strip()
+    if language:
+        params["language"] = str(language).strip().lower()
+    if countrycode:
+        params["countrycode"] = str(countrycode).strip().upper()
+    if tag:
+        params["tag"] = str(tag).strip().lower()
+
+    cache_key = tuple(sorted(params.items())) + (("max", int(max_results)),)
+    cached = _cache_get(_RADIO_SEARCH_CACHE, cache_key)
+    if cached is not None:
+        alive = [dict(x) for x in cached if not is_radio_url_dead(x.get("url"))]
+        for idx_i, it in enumerate(alive, 1):
+            it["id"] = idx_i
+        if alive:
+            return alive
+
+    qs = urllib.parse.urlencode(params)
+    headers = {"User-Agent": "YyrzMusicBot/2.7 (+https://github.com)"}
+    raw_items = None
+    for mirror in RADIO_BROWSER_MIRRORS:
+        try:
+            data = _http_get_json(f"{mirror}/json/stations/search?{qs}", headers=headers, timeout=4, retries=1)
+            if isinstance(data, list):
+                raw_items = data
+                break
+        except Exception as e:
+            print(f"[RadioBrowser] {mirror} failed: {e}", flush=True)
+
+    if not raw_items:
+        return []
+
+    results, seen = [], set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("lastcheckok") == 0:
+            continue
+        formatted = _format_rb_station(item, len(results) + 1)
+        if not formatted or formatted["url"] in seen or is_radio_url_dead(formatted["url"]):
+            continue
+        seen.add(formatted["url"])
+        results.append(formatted)
+        if len(results) >= int(max_results):
+            break
+
+    if results:
+        _cache_set(_RADIO_SEARCH_CACHE, cache_key, [dict(x) for x in results], ttl=600)
+    return results
+
+
+def get_persian_radio_stations(max_results=10, custom_stations=None):
+    """دریافت ایستگاه‌های زنده فارسی و ایرانی (سفارشی + Radio-Browser)."""
+    results, seen = [], set()
+
+    for st in (custom_stations or []):
+        if not isinstance(st, dict):
+            continue
+        url = _sanitize_http_url(st.get("url") or "")
+        name = (st.get("name") or "").strip()
+        if url and name and url not in seen and not is_radio_url_dead(url):
+            seen.add(url)
+            results.append({
+                "id": len(results) + 1,
+                "title": name,
+                "url": url,
+                "duration": 0,
+                "source": "Radio",
+                "is_radio": True,
+                "genre": "سفارشی ⭐",
+                "country": "Iran",
+                "bitrate": 0,
+            })
+
+    for st in NEDXCO_RADIO_CATALOG:
+        if len(results) >= int(max_results):
+            break
+        url = _sanitize_http_url(st.get("url") or "")
+        if url and url not in seen and not is_radio_url_dead(url):
+            seen.add(url)
+            results.append({
+                "id": len(results) + 1,
+                "title": st["title"],
+                "url": url,
+                "duration": 0,
+                "source": "Radio",
+                "is_radio": True,
+                "genre": st.get("genre") or "موزیک فارسی 🎵",
+                "country": "Iran",
+                "bitrate": 256,
+            })
+
+    for kwargs in ({"language": "persian"}, {"countrycode": "IR"}, {"tag": "persian"}):
+        if len(results) >= int(max_results):
+            break
+        try:
+            fetched = search_radio_browser(max_results=max_results, **kwargs)
+            for item in fetched:
+                if item["url"] in seen:
+                    continue
+                seen.add(item["url"])
+                item["id"] = len(results) + 1
+                results.append(item)
+                if len(results) >= int(max_results):
+                    break
+        except Exception:
+            pass
+
+    return results
+
+
+def search_radio_stations(query="", max_results=8, custom_stations=None):
+    """جست‌وجوی یکپارچه رادیو (کاتالوگ ۱۰۴ شبکه ایران‌صدا -> سفارشی -> خارجی منتخب -> Radio-Browser)."""
+    q = (query or "").strip()
+    if not q:
+        return get_irib_radio_catalog(custom_stations=custom_stations, category="all")
+
+    low_q = q.lower()
+    results, seen = [], set()
+
+    # ۰) تطبیق مستقیم با کاتالوگ ۱۰۴ شبکه رادیو و رادیو نما (صداوسیما)
+    for st in match_irib_stations(q, custom_stations=custom_stations, max_results=max_results):
+        dedup = f"irib:{st['id']}"
+        if dedup not in seen:
+            seen.add(dedup)
+            if st.get("url"):
+                seen.add(st["url"])
+            item = dict(st)
+            item["id"] = len(results) + 1
+            results.append(item)
+            if len(results) >= int(max_results):
+                return results
+
+    # ۱) تطبیق با ایستگاه‌های سفارشی کاربر
+    for st in (custom_stations or []):
+        if not isinstance(st, dict):
+            continue
+        name = (st.get("name") or "").strip()
+        url = _sanitize_http_url(st.get("url") or "")
+        if not name or not url or url in seen or is_radio_url_dead(url):
+            continue
+        if low_q in name.lower():
+            seen.add(url)
+            results.append({
+                "id": len(results) + 1,
+                "title": name,
+                "url": url,
+                "duration": 0,
+                "source": "Radio",
+                "is_radio": True,
+                "genre": "سفارشی ⭐",
+                "country": "",
+                "bitrate": 0,
+            })
+
+    # ۲) تطبیق با ایستگاه‌های منتخب داخلی
+    for st in DEFAULT_RADIO_STATIONS:
+        haystack = " ".join([st["title"], st.get("genre", ""), " ".join(st.get("keywords", ()))]).lower()
+        if low_q in haystack and st["url"] not in seen and not is_radio_url_dead(st["url"]):
+            seen.add(st["url"])
+            results.append({
+                "id": len(results) + 1,
+                "title": st["title"],
+                "url": st["url"],
+                "duration": 0,
+                "source": "Radio",
+                "is_radio": True,
+                "genre": st.get("genre") or "Radio",
+                "country": st.get("country") or "",
+                "bitrate": int(st.get("bitrate") or 0),
+            })
+
+    # ۳) جست‌وجوی زنده در Radio-Browser با ترجمه هوشمند ژانرها و ایستگاه‌های فارسی
+    if len(results) < int(max_results):
+        alias = _RADIO_GENRE_ALIASES.get(low_q)
+        rb_calls = []
+        if alias:
+            tag_or_lang, cc = alias
+            if tag_or_lang in ("persian", "turkish", "arabic"):
+                rb_calls.append({"language": tag_or_lang})
+                if cc:
+                    rb_calls.append({"countrycode": cc})
+            elif tag_or_lang == "javan":
+                rb_calls.append({"query": "javan"})
+                rb_calls.append({"query": "radio javan"})
+                rb_calls.append({"language": "persian"})
+            else:
+                rb_calls.append({"tag": tag_or_lang})
+                rb_calls.append({"query": tag_or_lang})
+        else:
+            rb_calls.append({"query": q})
+            rb_calls.append({"tag": low_q})
+
+        for kwargs in rb_calls:
+            if len(results) >= int(max_results):
+                break
+            try:
+                for item in search_radio_browser(max_results=max_results, **kwargs):
+                    if item["url"] in seen:
+                        continue
+                    seen.add(item["url"])
+                    item["id"] = len(results) + 1
+                    results.append(item)
+                    if len(results) >= int(max_results):
+                        break
+            except Exception:
+                pass
+
+    return results[: int(max_results)]
+
+
+def _parse_radio_playlist_text(text, base_url=""):
+    """استخراج اولین آدرس استریم واقعی از فایل‌های پلی‌لیست .pls یا .m3u."""
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    for ln in lines:
+        m = re.match(r"^File\d+\s*=\s*(https?://\S+)$", ln, re.I)
+        if m:
+            return m.group(1).strip()
+    for ln in lines:
+        if ln.startswith("#"):
+            continue
+        if ln.startswith(("http://", "https://")):
+            return ln
+        if base_url and not ln.startswith("[") and "=" not in ln:
+            joined = urllib.parse.urljoin(base_url, ln)
+            if joined.startswith(("http://", "https://")):
+                return joined
+    return None
+
+
+def resolve_radio_stream(url, timeout=6, _depth=0):
+    """اعتبارسنجی سریع و استخراج لینک نهایی استریم رادیو با تشخیص دقیق خطای DNS و ثبت ایستگاه قطع‌شده."""
+    target = _sanitize_http_url(url)
+    if not target.startswith(("http://", "https://")):
+        raise RuntimeError("لینک استریم رادیو معتبر نیست (باید با http یا https شروع شود).")
+    if _depth > 2:
+        return {"url": target, "content_type": "", "icy_name": ""}
+
+    headers = _build_radio_headers(target, extra={"Icy-MetaData": "0"})
+    req = urllib.request.Request(_sanitize_http_url(target), headers=headers)
+    try:
+        with _urlopen_radio(req, timeout=timeout) as resp:
+            final_url = resp.geturl() or target
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            icy_name = (resp.headers.get("icy-name") or resp.headers.get("Icy-Name") or "").strip()
+
+            is_hls = ".m3u8" in final_url.lower() or ("mpegurl" in ctype)
+            is_playlist_hint = (
+                final_url.lower().split("?")[0].endswith((".pls", ".m3u", ".xspf"))
+                or any(k in ctype for k in ("audio/x-scpls", "audio/x-mpegurl", "application/pls"))
+            )
+            read_size = 4096 if (is_playlist_hint or is_hls) else 512
+            sample = resp.read(read_size)
+
+            is_hls = is_hls and (b"#EXT-X-" in sample or ".m3u8" in final_url.lower())
+            is_playlist = not is_hls and (is_playlist_hint or sample.lstrip().startswith(b"[playlist]"))
+            if is_playlist:
+                extracted = _parse_radio_playlist_text(sample.decode("utf-8", errors="ignore"), base_url=final_url)
+                if extracted and extracted != final_url:
+                    return resolve_radio_stream(extracted, timeout=timeout, _depth=_depth + 1)
+                mark_radio_url_dead(target)
+                raise RuntimeError("لینک استریم معتبر داخل فایل پلی‌لیست رادیو یافت نشد.")
+
+            if "text/html" in ctype or _looks_like_html(sample):
+                mark_radio_url_dead(target)
+                raise RuntimeError("این آدرس صفحه وب (HTML) است و استریم زنده صوتی نیست.")
+
+            return {"url": final_url, "content_type": ctype, "icy_name": icy_name}
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410, 403, 502, 503):
+            mark_radio_url_dead(target)
+        raise RuntimeError(f"ایستگاه رادیو پاسخ نداد (HTTP {e.code}).") from e
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+        mark_radio_url_dead(target)
+        err_low = str(e).lower()
+        if "name or service not known" in err_low or "nodename nor servname" in err_low or "getaddrinfo failed" in err_low:
+            host = urllib.parse.urlparse(target).netloc
+            raise RuntimeError(f"دامنه ایستگاه رادیویی ({host}) دیگر فعال نیست یا در DNS یافت نشد.") from e
+        raise RuntimeError(f"اتصال به سرور رادیو برقرار نشد: {e}") from e
+
+
+def _build_radio_ffmpeg_cmd(stream_url, out_target, volume=100, bass=0, treble=0, bitrate=None, duration_sec=None, fmt="mp3", compat=False):
+    """ساخت دستور FFmpeg استودیویی و ضد خط‌وخش برای استریم زنده رادیو (هم‌کیفیت با آهنگ و کم‌فشار روی Railway)."""
+    af = build_radio_ffmpeg_filter(volume=volume, bass=bass, treble=treble)
+    br = str(bitrate or RADIO_BITRATE)
+    is_hls = ".m3u8" in str(stream_url or "").lower()
+    radio_proxy = _get_radio_proxy()
+    cmd = [
+        "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-threads", RADIO_FFMPEG_THREADS,
+    ]
+    if not compat:
+        cmd += ["-user_agent", UA_DESKTOP]
+        if _is_irib_host(stream_url):
+            cmd += ["-headers", "Referer: https://radio.iranseda.ir/\r\nOrigin: https://radio.iranseda.ir\r\n"]
+        if str(stream_url or "").lower().startswith("https://"):
+            cmd += ["-tls_verify", "0"]
+        if radio_proxy and radio_proxy.startswith(("http://", "https://")):
+            cmd += ["-http_proxy", radio_proxy]
+        cmd += [
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_on_network_error", "1",
+            "-reconnect_on_http_error", "4xx,5xx",
+            "-reconnect_delay_max", "5",
+            "-rw_timeout", "15000000",
+            "-fflags", "+discardcorrupt",
+            "-probesize", "131072" if is_hls else "65536",
+            "-analyzeduration", "2000000" if is_hls else "1000000",
+            "-thread_queue_size", "1024",
+        ]
+        if not is_hls:
+            cmd += ["-reconnect_at_eof", "1"]
+    cmd += ["-i", str(stream_url)]
+    if duration_sec and duration_sec > 0:
+        cmd += ["-t", str(int(duration_sec))]
+    cmd += [
+        "-vn", "-sn", "-dn", "-af", af,
+        "-codec:a", "libmp3lame",
+        "-b:a", br,
+        "-compression_level", "2",
+        "-ar", "48000", "-ac", "2",
+        "-write_xing", "0", "-id3v2_version", "0",
+    ]
+    if fmt:
+        cmd += ["-f", fmt]
+    cmd.append(str(out_target))
+    return cmd
+
+
+class RadioRelayStream:
+    """رله زنده محلی با بافر حافظه‌ای (Jitter Buffer) و اتصال مجدد خودکار بدون قطع شدن ویس‌چت."""
+
+    def __init__(self, stream_url, volume=100, bass=0, treble=0, bitrate=None, prebuffer_bytes=None, max_buffer_bytes=1048576):
+        if not shutil.which("ffmpeg"):
+            raise RuntimeError("برنامه ffmpeg روی سرور نصب نیست.")
+        self.stream_url = str(stream_url)
+        self.volume = volume
+        self.bass = bass
+        self.treble = treble
+        self.bitrate = str(bitrate or RADIO_BITRATE)
+        self.prebuffer_bytes = int(prebuffer_bytes or (RADIO_PREBUFFER_KB * 1024))
+        self.max_buffer_bytes = max(self.prebuffer_bytes * 3, int(max_buffer_bytes))
+
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._chunks = deque()
+        self._buffered_bytes = 0
+        self._total_produced = 0
+        self._stop_event = threading.Event()
+        self._ready_event = threading.Event()
+        self._fatal_error = None
+        self._proc = None
+        self._thread = threading.Thread(target=self._producer_loop, name="radio_relay", daemon=True)
+
+    def start(self, wait_timeout=12.0):
+        self._thread.start()
+        if not self._ready_event.wait(timeout=float(wait_timeout)):
+            err = self._fatal_error or "پاسخ صوتی از سرور رادیو در مهلت مجاز دریافت نشد."
+            self.stop()
+            raise RuntimeError(err)
+        if self._fatal_error and self._total_produced < 4096:
+            err = self._fatal_error
+            self.stop()
+            raise RuntimeError(err)
+        return True
+
+    def _terminate_proc(self):
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
                     try:
-                        removed = await asyncio.to_thread(
-                            cleanup_downloads,
-                            DOWNLOAD_DIR,
-                            None,
-                            1800,
-                            _collect_active_keep_paths(),
-                        )
-                        if removed:
-                            print(f"[Maintenance] Removed {removed} old files from {DOWNLOAD_DIR}", flush=True)
-                        gc.collect()
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        proc.kill()
+            except Exception:
+                pass
+            for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if pipe:
+                    try:
+                        pipe.close()
                     except Exception:
                         pass
 
-                chats = []
-                # اولویت با تارگت ثبت‌شده در دیتابیس (تنظیم تارگت)، سپس متغیر محیطی، سپس کش لیست چت‌ها
-                if db.data.get("target_group"):
-                    chats.append(db.data["target_group"])
-                elif TARGET_GROUP_GUID:
-                    chats.append(TARGET_GROUP_GUID)
-                else:
-                    if now_mono >= cached_chats_exp or not cached_chats:
-                        chats_data = to_plain_dict(await client.get_chats()) or {}
-                        chat_list = chats_data.get("chats") or chats_data.get("data", {}).get("chats") or []
-                        found = []
-                        for ch in chat_list:
-                            og = ch.get("object_guid") if isinstance(ch, dict) else None
-                            if og and str(og).startswith("g0"):
-                                found.append(og)
-                                if len(found) >= 5:
-                                    break
-                        cached_chats = found
-                        cached_chats_exp = now_mono + CHAT_LIST_CACHE_TTL
-                    chats = list(cached_chats)
-
-                for chat_guid in chats:
-                    if stop_event.is_set():
-                        break
-                    try:
-                        data = to_plain_dict(await client.get_messages(chat_guid, max_id=None, limit=8)) or {}
-                        msgs = data.get("messages") or data.get("data", {}).get("messages") or []
-                        if not msgs:
-                            continue
-
-                        if chat_guid not in seen_ids:
-                            seen_dq = deque(maxlen=200)
-                            max_num = 0
-                            for m in msgs:
-                                if not isinstance(m, dict):
-                                    continue
-                                mid = str(m.get("message_id") or "")
-                                if mid:
-                                    seen_dq.append(mid)
-                                    if mid.isdigit():
-                                        max_num = max(max_num, int(mid))
-                            seen_ids[chat_guid] = seen_dq
-                            last_num_ids[chat_guid] = max_num
-                            continue
-
-                        seen_dq = seen_ids[chat_guid]
-                        max_num = last_num_ids.get(chat_guid, 0)
-
-                        ordered_msgs = sorted(
-                            (m for m in msgs if isinstance(m, dict) and m.get("message_id")),
-                            key=lambda m: int(str(m["message_id"])) if str(m["message_id"]).isdigit() else 0,
-                        )
-
-                        for msg in ordered_msgs:
-                            mid = str(msg.get("message_id") or "")
-                            if not mid or mid in seen_dq or mid in BOT_SENT_IDS:
-                                continue
-                            if mid.isdigit():
-                                num_id = int(mid)
-                                if num_id <= max_num:
-                                    continue
-                                max_num = num_id
-                            seen_dq.append(mid)
-
-                            text = msg.get("text")
-                            author = msg.get("author_object_guid") or msg.get("author_guid")
-                            if not text:
-                                continue
-
-                            async def _run_cmd(cg=chat_guid, r_to=mid, txt=text, auth=author, rmid=msg.get("reply_to_message_id")):
-                                async def _reply(content):
-                                    sent = await client.send_message(cg, content, reply_to_message_id=r_to)
-                                    _remember_bot_msg(sent)
-                                    return sent
-                                try:
-                                    await handle_command(_reply, txt, auth, replied_msg=rmid, chat_guid=cg, client=client)
-                                except Exception as cmd_err:
-                                    print(f"[CMD ERROR] ({txt}): {cmd_err}", flush=True)
-
-                            _track_bg_task(_run_cmd())
-
-                        last_num_ids[chat_guid] = max_num
-                    except Exception as chat_err:
-                        print(f"[CHAT ERROR] {chat_guid}: {chat_err}", flush=True)
-
-                consecutive_errors = 0
-                HEALTH_STATE["poll_ok"] = True
-                HEALTH_STATE["last_poll_ts"] = time.time()
-                HEALTH_STATE["errors"] = 0
-                sleep_sec = POLL_INTERVAL
-            except Exception as e:
-                consecutive_errors += 1
-                HEALTH_STATE["poll_ok"] = False
-                HEALTH_STATE["errors"] = consecutive_errors
-                sleep_sec = min(15.0, POLL_INTERVAL * (2 ** min(consecutive_errors, 4)))
-                print(f"[POLL ERROR #{consecutive_errors}] {e} (retry in {sleep_sec:.1f}s)", flush=True)
-
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=sleep_sec)
-            except asyncio.TimeoutError:
-                pass
-
-
-
-    async def main():
-        stop_event = asyncio.Event()
-        loop = asyncio.get_running_loop()
-
-        def _trigger_shutdown(sig_name):
-            if not stop_event.is_set():
-                print(f"[Shutdown] Received {sig_name}; cleaning up active playbacks and DB...", flush=True)
-                stop_event.set()
-
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            try:
-                loop.add_signal_handler(sig, _trigger_shutdown, sig.name)
-            except (NotImplementedError, RuntimeError):
-                pass
-
+    def _producer_loop(self):
+        compat = False
+        restarts = 0
         try:
-            async with Client(name=session_name) as client:
-                await poll_loop(client, stop_event)
-        finally:
-            await shutdown_all_playbacks()
-            print("[Shutdown] Clean exit complete.", flush=True)
+            while not self._stop_event.is_set():
+                cmd = _build_radio_ffmpeg_cmd(
+                    self.stream_url,
+                    "pipe:1",
+                    volume=self.volume,
+                    bass=self.bass,
+                    treble=self.treble,
+                    bitrate=self.bitrate,
+                    fmt="mp3",
+                    compat=compat,
+                )
+                try:
+                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=32768)
+                except Exception as exc:
+                    self._fatal_error = f"خطا در اجرای FFmpeg: {exc}"
+                    self._ready_event.set()
+                    break
 
-    threading.Thread(target=start_keep_alive_server, daemon=True).start()
-    asyncio.run(main())
+                self._proc = proc
+                got_bytes_this_run = 0
+                try:
+                    while not self._stop_event.is_set():
+                        data = proc.stdout.read(16384)
+                        if not data:
+                            break
+                        got_bytes_this_run += len(data)
+                        with self._cond:
+                            while self._buffered_bytes >= self.max_buffer_bytes and not self._stop_event.is_set():
+                                # اگر مصرف‌کننده کند باشد یا هنوز وصل نشده باشد، تا آزادشدن جا صبر می‌کنیم
+                                self._cond.wait(timeout=0.25)
+                            if self._stop_event.is_set():
+                                break
+                            self._chunks.append(data)
+                            self._buffered_bytes += len(data)
+                            self._total_produced += len(data)
+                            if not self._ready_event.is_set() and self._buffered_bytes >= self.prebuffer_bytes:
+                                self._ready_event.set()
+                            self._cond.notify_all()
+                finally:
+                    stderr_txt = ""
+                    try:
+                        if proc.stderr:
+                            stderr_txt = proc.stderr.read().decode("utf-8", errors="ignore")[:300]
+                    except Exception:
+                        pass
+                    self._terminate_proc()
+
+                if self._stop_event.is_set():
+                    break
+
+                if got_bytes_this_run == 0 and not compat and ("unrecognized option" in stderr_txt.lower() or "option not found" in stderr_txt.lower()):
+                    compat = True
+                    continue
+
+                if got_bytes_this_run > 16384:
+                    restarts = 0
+                else:
+                    restarts += 1
+
+                if restarts >= 5:
+                    self._fatal_error = stderr_txt.strip() or "اتصال به استریم رادیو مکرراً قطع شد."
+                    self._ready_event.set()
+                    break
+
+                # اگر قبل از قطع کوتاه حداقل داده داشتیم، آماده شدن را اعلام کن تا مصرف‌کننده گیر نکند
+                if self._total_produced >= 8192 and not self._ready_event.is_set():
+                    self._ready_event.set()
+
+                self._stop_event.wait(timeout=min(3.0, 0.5 * restarts + 0.3))
+        finally:
+            self._terminate_proc()
+            self._ready_event.set()
+            with self._cond:
+                self._cond.notify_all()
+
+    def iter_chunks(self):
+        """ارسال پیوسته بایت‌های صوتی از بافر حافظه‌ای به سرویس‌دهنده HTTP محلی."""
+        while True:
+            with self._cond:
+                while not self._chunks and not self._stop_event.is_set():
+                    if not self._thread.is_alive():
+                        return
+                    self._cond.wait(timeout=0.5)
+                if self._chunks:
+                    chunk = self._chunks.popleft()
+                    self._buffered_bytes -= len(chunk)
+                    self._cond.notify_all()
+                else:
+                    return
+            yield chunk
+
+    def stop(self):
+        self._stop_event.set()
+        self._terminate_proc()
+        self._ready_event.set()
+        with self._cond:
+            self._chunks.clear()
+            self._buffered_bytes = 0
+            self._cond.notify_all()
+
+
+def start_radio_ffmpeg_relay(stream_url, fifo_path, volume=100, bass=0, treble=0, bitrate=None):
+    """سازگاری عقب‌رو؛ استفاده داخلی جایگزین‌شده با RadioRelayStream."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("برنامه ffmpeg روی سرور نصب نیست.")
+    cmd = _build_radio_ffmpeg_cmd(stream_url, fifo_path, volume=volume, bass=bass, treble=treble, bitrate=bitrate, fmt="mp3")
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def capture_radio_buffer(stream_url, dest_mp3, seconds=None, volume=100, bass=0, treble=0, bitrate=None):
+    """ضبط سریع و اتمیک قطعه زنده از استریم رادیو با سقف زمانی قطعی و بیت‌ریت بهینه."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("برنامه ffmpeg روی این هاست نصب نیست؛ پخش بافرشده رادیو نیاز به ffmpeg دارد.")
+    dur_sec = max(10, min(180, int(seconds or RADIO_START_BUFFER_SECONDS)))
+    br = str(bitrate or RADIO_BITRATE)
+    hard_timeout = dur_sec + 18
+
+    try:
+        return _run_ffmpeg_atomic(
+            lambda out_f: _build_radio_ffmpeg_cmd(stream_url, out_f, volume=volume, bass=bass, treble=treble, bitrate=br, duration_sec=dur_sec, fmt=None, compat=False),
+            dest_mp3,
+            timeout=hard_timeout,
+        )
+    except RuntimeError as err:
+        if "unrecognized option" in str(err).lower() or "option not found" in str(err).lower():
+            return _run_ffmpeg_atomic(
+                lambda out_f: _build_radio_ffmpeg_cmd(stream_url, out_f, volume=volume, bass=bass, treble=treble, bitrate=br, duration_sec=dur_sec, fmt=None, compat=True),
+                dest_mp3,
+                timeout=hard_timeout,
+            )
+        raise
