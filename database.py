@@ -52,6 +52,7 @@ DEFAULT_DATA = {
     "group_charges": {},
     "group_meta": {},
     "send_audio_file": {},
+    "custom_radios": [],
 }
 
 
@@ -219,3 +220,46 @@ class Database:
     def is_group_charged(self, group_guid):
         """بررسی فعال بودن شارژ گروه"""
         return self.get_group_charge_remaining(group_guid) > 0
+
+    # --- ایستگاه‌های رادیویی سفارشی ---
+    def get_custom_radios(self):
+        items = self.data.get("custom_radios", [])
+        return [dict(x) for x in items if isinstance(x, dict) and x.get("name") and x.get("url")]
+
+    def add_custom_radio(self, name, url):
+        clean_name = str(name or "").strip()
+        clean_url = str(url or "").strip()
+        if not clean_name or not clean_url:
+            return False
+        with _SAVE_LOCK:
+            radios = self.data.setdefault("custom_radios", [])
+            low_name = clean_name.lower()
+            for item in radios:
+                if isinstance(item, dict) and str(item.get("name", "")).strip().lower() == low_name:
+                    item["name"] = clean_name
+                    item["url"] = clean_url
+                    self.save()
+                    return True
+            radios.append({"name": clean_name, "url": clean_url})
+            self.save()
+            return True
+
+    def remove_custom_radio(self, target):
+        key = str(target or "").strip()
+        if not key:
+            return None
+        with _SAVE_LOCK:
+            radios = self.data.setdefault("custom_radios", [])
+            if key.isdigit():
+                idx = int(key) - 1
+                if 0 <= idx < len(radios):
+                    removed = radios.pop(idx)
+                    self.save()
+                    return removed.get("name") or key
+            low_key = key.lower()
+            for idx, item in enumerate(radios):
+                if isinstance(item, dict) and str(item.get("name", "")).strip().lower() == low_key:
+                    removed = radios.pop(idx)
+                    self.save()
+                    return removed.get("name") or key
+        return None
