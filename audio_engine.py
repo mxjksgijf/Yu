@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import base64
+from collections import deque
 import gc
 import gzip
 import hashlib
@@ -8,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import threading
@@ -23,10 +25,14 @@ DOWNLOAD_DIR = (
     or ("/tmp/yyrz_downloads" if IS_RAILWAY else "downloads")
 )
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-print(f"[AudioEngine] Loaded v2.7_railway_radio (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
+print(f"[AudioEngine] Loaded v2.12_studio_railway (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
 
 DEFAULT_AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "320k").strip() or "320k"
-FFMPEG_THREADS = str(max(1, min(8, int(os.getenv("FFMPEG_THREADS", "2") or 2))))
+# پیش‌فرض خاموش تا همه آهنگ‌ها دقیقاً مثل سورس اصلی با 48kHz / 320k و بدون هدر VBR/ID3v2 تمیز شوند
+FAST_MP3_PASSTHROUGH = os.getenv("FAST_MP3_PASSTHROUGH", "0").strip().lower() in ("1", "true", "yes")
+PARSSOURCE_ONLY = os.getenv("PARSSOURCE_ONLY", "0").strip().lower() in ("1", "true", "yes")
+FFMPEG_THREADS = str(max(0, min(8, int(os.getenv("FFMPEG_THREADS", "4") or 4))))
+RADIO_FFMPEG_THREADS = str(max(1, min(4, int(os.getenv("RADIO_FFMPEG_THREADS", "2") or 2))))
 MAX_CACHED_DOWNLOADS = max(2, int(os.getenv("MAX_CACHED_DOWNLOADS", "6" if IS_RAILWAY else "8") or 6))
 _DEFAULT_COOKIES_PATH = "/tmp/yyrz_cookies.txt" if IS_RAILWAY else "cookies.txt"
 COOKIES_FILE = os.getenv("COOKIES_FILE", _DEFAULT_COOKIES_PATH).strip() or _DEFAULT_COOKIES_PATH
@@ -192,21 +198,67 @@ def _mask_secret_url(url):
     return re.sub(r"((?:api_key|apikey|key)=)[^&\s]+", r"\1***", str(url), flags=re.I)
 
 
-def _http_get_json(url, headers=None, timeout=10, retries=1):
+def _sanitize_http_url(url):
+    """کدگذاری امن فاصله‌ها و کاراکترهای فارسی بدون خراب کردن پارامترهای ازقبل‌کدگذاری‌شده (%26, %3D, %20)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    # اگر لینک از قبل تماماً ASCII و بدون فاصله/کاراکتر کنترلی است، دست‌نخورده برمی‌گردانیم
+    try:
+        raw.encode("ascii")
+        if not any(ch in raw for ch in (" ", "\t", "\r", "\n", "<", ">", '"', "{", "}", "|", "^", "`")):
+            return raw
+    except UnicodeEncodeError:
+        pass
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        path = urllib.parse.quote(parsed.path, safe="/%:@!$&'()*+,;=-._~")
+        query = urllib.parse.quote(parsed.query, safe="=%&/:@!$'()*+,;?-._~")
+        frag = urllib.parse.quote(parsed.fragment, safe="%-._~")
+        netloc = parsed.netloc
+        try:
+            netloc.encode("ascii")
+        except UnicodeEncodeError:
+            netloc = netloc.encode("idna").decode("ascii")
+        return urllib.parse.urlunsplit((parsed.scheme, netloc, path, query, frag))
+    except Exception:
+        return raw.replace(" ", "%20")
+
+
+def _get_parssource_proxy():
+    return (os.getenv("PARSSOURCE_PROXY") or os.getenv("IRAN_PROXY") or "").strip()
+
+
+def _open_url_smart(req, timeout=10, ctx=None, proxy_url=""):
+    if proxy_url and proxy_url.startswith(("http://", "https://")):
+        handlers = [urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})]
+        if ctx is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+
+
+def _http_get_json(url, headers=None, timeout=10, retries=1, proxy_url=""):
     req_headers = {
         "User-Agent": UA_DESKTOP,
-        "Accept": "application/json",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
         "Accept-Encoding": "gzip",
         "Connection": "close",
     }
     if headers:
         req_headers.update(headers)
-    safe_url = _mask_secret_url(url)
+    clean_url = _sanitize_http_url(url)
+    safe_url = _mask_secret_url(clean_url)
     last_err = None
-    for attempt in range(1, max(1, retries) + 1):
+    ssl_unverified = False
+    max_tries = max(1, int(retries))
+
+    for attempt in range(1, max_tries + 2):
+        ctx = ssl._create_unverified_context() if ssl_unverified else None
         try:
-            req = urllib.request.Request(url, headers=req_headers)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            req = urllib.request.Request(clean_url, headers=req_headers)
+            with _open_url_smart(req, timeout=timeout, ctx=ctx, proxy_url=proxy_url) as resp:
                 raw = _read_http_text(resp)
                 if not raw.strip():
                     raise RuntimeError(f"پاسخ خالی از {safe_url}")
@@ -218,10 +270,16 @@ def _http_get_json(url, headers=None, timeout=10, retries=1):
             except Exception:
                 pass
             raise RuntimeError(f"HTTP {e.code}: {body or e.reason}")
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+        except (urllib.error.URLError, ssl.SSLError, TimeoutError, ConnectionError, OSError) as e:
             last_err = e
-            if attempt < retries:
-                time.sleep(0.8)
+            err_low = str(e).lower()
+            if (not ssl_unverified) and any(k in err_low for k in ("certificate_verify_failed", "ssl", "cert")):
+                ssl_unverified = True
+                continue
+            if attempt < max_tries:
+                time.sleep(0.6)
+            else:
+                break
     raise last_err or RuntimeError(f"خطا در اتصال به {safe_url}")
 
 
@@ -230,22 +288,33 @@ def _looks_like_html(chunk_bytes):
     return head.startswith((b"<!doctype html", b"<html", b"<head", b"<body", b"<?xml"))
 
 
-def _download_binary(url, dest_path, headers=None, timeout=15, retries=1, max_total_seconds=35, max_bytes=120 * 1024 * 1024):
-    """دانلود اتمیک فایل باینری با رد صفحات HTML خطا و سقف زمانی واقعی."""
-    req_headers = {"User-Agent": UA_DESKTOP, "Connection": "close"}
+def _download_binary(url, dest_path, headers=None, timeout=15, retries=1, max_total_seconds=35, max_bytes=120 * 1024 * 1024, proxy_url=""):
+    """دانلود اتمیک فایل باینری با کدگذاری امن لینک فارسی/فاصله، پشتیبانی SSL سایت‌های ایرانی و رد HTML."""
+    req_headers = {
+        "User-Agent": UA_DESKTOP,
+        "Accept": "audio/mpeg, audio/*;q=0.9, */*;q=0.8",
+        "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
+        "Connection": "close",
+    }
     if headers:
-        req_headers.update(headers)
+        for hk, hv in headers.items():
+            if hv:
+                req_headers[hk] = _sanitize_http_url(hv) if hk.lower() == "referer" else hv
+    clean_url = _sanitize_http_url(url)
     parent = os.path.dirname(os.path.abspath(dest_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
     part_path = f"{dest_path}.{os.getpid()}.{threading.get_ident() % 100000}.part"
     last_err = None
-    for attempt in range(1, max(1, retries) + 1):
-        req = urllib.request.Request(url, headers=req_headers)
+    ssl_unverified = False
+
+    for attempt in range(1, max(1, retries) + 2):
+        req = urllib.request.Request(clean_url, headers=req_headers)
         started = time.monotonic()
         total_written = 0
+        ctx = ssl._create_unverified_context() if ssl_unverified else None
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _open_url_smart(req, timeout=timeout, ctx=ctx, proxy_url=proxy_url) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if "text/html" in ctype or "application/xhtml" in ctype:
                     raise RuntimeError("آدرس خروجی صفحه HTML برگرداند نه فایل صوتی.")
@@ -269,11 +338,17 @@ def _download_binary(url, dest_path, headers=None, timeout=15, retries=1, max_to
                 os.replace(part_path, dest_path)
                 return True
             _safe_remove(part_path)
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, RuntimeError) as e:
+        except (urllib.error.URLError, ssl.SSLError, TimeoutError, ConnectionError, OSError, RuntimeError) as e:
             _safe_remove(part_path)
             last_err = e
-            if attempt < retries:
-                time.sleep(0.8)
+            err_low = str(e).lower()
+            if (not ssl_unverified) and any(k in err_low for k in ("certificate_verify_failed", "ssl", "cert")):
+                ssl_unverified = True
+                continue
+            if attempt < max(1, retries):
+                time.sleep(0.6)
+            else:
+                break
     if last_err:
         raise last_err
     return False
@@ -458,11 +533,50 @@ def _run_ffmpeg_atomic(cmd_builder, dest_path, timeout=35):
         _safe_remove(tmp_out, keep_path=dest_path)
 
 
-def convert_video_to_mp3(video_path, mp3_path=None, bitrate=None):
-    """تبدیل سریع و باکیفیت استودیویی برای ویس‌چت (320kbps / 48kHz استریو بدون پرش فریم)."""
+def _is_ready_mp3(file_path):
+    """بررسی سریع سلامت فایل MP3 با ffprobe (برای حذف تبدیل تکراری و کاهش چشمگیر تاخیر شروع پخش)."""
+    if not file_path or not os.path.isfile(file_path) or os.path.getsize(file_path) <= 4096:
+        return False
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-select_streams", "a:0",
+            "-show_entries", "stream=codec_name,sample_rate,channels:format=duration",
+            "-of", "json",
+            str(file_path),
+        ]
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=5)
+        info = json.loads(out.decode("utf-8", errors="ignore") or "{}")
+        streams = info.get("streams") or []
+        dur = float((info.get("format") or {}).get("duration") or 0)
+        if not streams or dur <= 1.0:
+            return False
+        st = streams[0]
+        codec = str(st.get("codec_name") or "").lower()
+        sr = int(st.get("sample_rate") or 0)
+        ch = int(st.get("channels") or 0)
+        return codec == "mp3" and sr in (44100, 48000) and ch in (1, 2)
+    except Exception:
+        return False
+
+
+def convert_video_to_mp3(video_path, mp3_path=None, bitrate=None, force_reencode=False):
+    """تبدیل فوق‌سریع به MP3؛ فایل‌های MP3 سالم بدون Re-encode سنگین در کسری از ثانیه آماده می‌شوند."""
     if not mp3_path:
         base, _ = os.path.splitext(video_path)
         mp3_path = f"{base}.mp3"
+
+    if FAST_MP3_PASSTHROUGH and not force_reencode and _is_ready_mp3(video_path):
+        parent = os.path.dirname(os.path.abspath(mp3_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if os.path.abspath(video_path) != os.path.abspath(mp3_path):
+            try:
+                os.replace(video_path, mp3_path)
+            except OSError:
+                shutil.copy2(video_path, mp3_path)
+        return mp3_path
+
     br = str(bitrate or DEFAULT_AUDIO_BITRATE)
 
     def _build(out_file):
@@ -1052,13 +1166,20 @@ def download_via_pytubefix(query_or_url, out_path=None):
     raise last_err or RuntimeError("دانلود با pytubefix ناموفق بود.")
 
 
-def download_parssource_item(item, out_path=None, timeout_sec=22):
+def download_parssource_item(item, out_path=None, timeout_sec=20):
     """دانلود مستقیم یک نتیجه Parssource با تلاش خودکار روی همه کیفیت‌ها (320 -> 128 -> استخراج از صفحه)."""
     if not isinstance(item, dict):
         raise RuntimeError("آیتم Parssource معتبر نیست.")
     title = (item.get("title") or "Music").strip()
     duration = int(item.get("duration") or 0)
     page_url = (item.get("page_url") or "").strip()
+    site_name = (item.get("site") or "").strip()
+    src_label = f"Parssource • {site_name}" if site_name else "Parssource smusic"
+    ps_proxy = _get_parssource_proxy()
+    started = time.monotonic()
+
+    def _rem():
+        return max(0.0, float(timeout_sec) - (time.monotonic() - started))
 
     urls_to_try = []
     for u in ([item.get("url")] + list(item.get("alt_urls") or [])):
@@ -1068,7 +1189,7 @@ def download_parssource_item(item, out_path=None, timeout_sec=22):
 
     if not urls_to_try and page_url.startswith(("http://", "https://")):
         try:
-            extracted = _extract_mp3_from_webpage(page_url, timeout=8)
+            extracted = _extract_mp3_from_webpage(page_url, timeout=7)
             if extracted:
                 urls_to_try.append(extracted)
         except Exception:
@@ -1076,6 +1197,9 @@ def download_parssource_item(item, out_path=None, timeout_sec=22):
 
     last_err = None
     for dl_url in urls_to_try:
+        rem = _rem()
+        if rem < 3.0:
+            break
         safe_id = _stable_id(dl_url)
         raw_file = os.path.join(DOWNLOAD_DIR, f"ps_{safe_id}.raw")
         dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"ps_{safe_id}_ready.mp3")
@@ -1084,41 +1208,52 @@ def download_parssource_item(item, out_path=None, timeout_sec=22):
             if dur > 0:
                 return {
                     "title": str(title), "file": dest_mp3, "url": dl_url,
-                    "duration": duration or dur, "source": "Parssource (Cache)",
+                    "duration": duration or dur, "source": f"{src_label} (Cache)",
+                    "cover": item.get("cover") or "", "site": site_name,
                 }
         headers = {"Referer": page_url} if page_url else None
         try:
             if _download_binary(
                 dl_url, raw_file, headers=headers,
-                timeout=min(12, max(6, int(timeout_sec))),
-                retries=1, max_total_seconds=timeout_sec,
+                timeout=min(8, max(5, int(rem))),
+                retries=1, max_total_seconds=max(8, int(rem)),
+                proxy_url=ps_proxy,
             ):
                 mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
                 cleanup_downloads(keep_paths=[mp3_path])
                 return {
                     "title": str(title), "file": mp3_path, "url": dl_url,
-                    "duration": duration or get_audio_duration(mp3_path), "source": "Parssource smusic",
+                    "duration": duration or get_audio_duration(mp3_path),
+                    "source": src_label,
+                    "cover": item.get("cover") or "", "site": site_name,
                 }
         except Exception as e:
+            print(f"[Parssource DL] Failed ({_mask_secret_url(dl_url)}): {e}", flush=True)
             last_err = e
         finally:
             _safe_remove(raw_file, keep_path=dest_mp3)
 
-    # اگر هیچ‌کدام از لینک‌های مستقیم جواب نداد، یک بار استخراج مستقیم از لینک صفحه امتحان می‌شود
-    if page_url.startswith(("http://", "https://")):
+    # اگر هیچ‌کدام از لینک‌های مستقیم جواب نداد، استخراج از لینک صفحه امتحان می‌شود
+    if page_url.startswith(("http://", "https://")) and _rem() >= 5.0:
         try:
-            extracted = _extract_mp3_from_webpage(page_url, timeout=8)
+            extracted = _extract_mp3_from_webpage(page_url, timeout=7)
             if extracted and extracted not in urls_to_try:
                 safe_id = _stable_id(extracted)
                 raw_file = os.path.join(DOWNLOAD_DIR, f"ps_{safe_id}.raw")
                 dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"ps_{safe_id}_ready.mp3")
                 try:
-                    if _download_binary(extracted, raw_file, headers={"Referer": page_url}, timeout=12, retries=1, max_total_seconds=timeout_sec):
+                    if _download_binary(
+                        extracted, raw_file, headers={"Referer": page_url},
+                        timeout=8, retries=1, max_total_seconds=max(8, int(_rem())),
+                        proxy_url=ps_proxy,
+                    ):
                         mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
                         cleanup_downloads(keep_paths=[mp3_path])
                         return {
                             "title": str(title), "file": mp3_path, "url": extracted,
-                            "duration": duration or get_audio_duration(mp3_path), "source": "Parssource smusic",
+                            "duration": duration or get_audio_duration(mp3_path),
+                            "source": src_label,
+                            "cover": item.get("cover") or "", "site": site_name,
                         }
                 finally:
                     _safe_remove(raw_file, keep_path=dest_mp3)
@@ -1128,21 +1263,32 @@ def download_parssource_item(item, out_path=None, timeout_sec=22):
     raise last_err or RuntimeError("دانلود فایل صوتی از Parssource ناموفق بود.")
 
 
-def download_via_parssource(query, out_path=None, timeout_sec=16):
-    """دانلود سریع MP3 مستقیم از Parssource smusic (بدون DRM و بسیار مناسب برای آهنگ‌های فارسی)."""
+def download_via_parssource(query, out_path=None, timeout_sec=26):
+    """دانلود مستقیم از Parssource smusic با جست‌وجوی ۸ نتیجه و سوییچ خودکار بین سایت‌های مختلف منبع."""
     clean_q = (query or "").strip()
     if not clean_q or not _parssource_ok():
         raise RuntimeError("سرویس Parssource در دسترس نیست.")
-    items = search_parssource_music(clean_q, limit=4, page=1)
+    started = time.monotonic()
+    items = search_parssource_music(clean_q, limit=8, page=1)
     if not items:
-        raise RuntimeError(f"نتیجه‌ای برای «{clean_q}» در Parssource پیدا نشد.")
+        raise RuntimeError(f"نتیجه‌ای برای «{clean_q}» در وب‌سرویس Parssource پیدا نشد.")
     last_err = None
+    failed_hosts = set()
     for item in items:
+        rem = float(timeout_sec) - (time.monotonic() - started)
+        if rem < 5.0:
+            break
+        primary_host = urllib.parse.urlparse(item.get("url") or "").netloc.lower()
+        # اگر یک هاست خاص روی آی‌پی سرور خطا داد، ابتدا سراغ سایت‌های منبع دیگر می‌رویم
+        if primary_host and primary_host in failed_hosts and len(items) > 1:
+            continue
         try:
-            return download_parssource_item(item, out_path=out_path, timeout_sec=timeout_sec)
+            return download_parssource_item(item, out_path=out_path, timeout_sec=min(14, max(7, int(rem))))
         except Exception as e:
             last_err = e
-    raise last_err or RuntimeError("دانلود از Parssource ناموفق بود.")
+            if primary_host:
+                failed_hosts.add(primary_host)
+    raise last_err or RuntimeError("دانلود از سایت‌های منبع Parssource ناموفق بود.")
 
 
 def download_via_soundcloud_ytdlp(query_or_url, out_path=None, timeout_sec=22):
@@ -1238,7 +1384,7 @@ def _download_youtube_url_internal(target_yt, out_path=None, fallback_query=None
     raise RuntimeError(" | ".join(errors[:2]) or "دانلود از یوتیوب ناموفق بود.")
 
 
-def download_audio(query_or_url, out_path=None, fallback_query=None, max_total_seconds=42):
+def download_audio(query_or_url, out_path=None, fallback_query=None, max_total_seconds=42, skip_parssource=False):
     """دانلود سریع و هوشمند با سقف زمانی واقعی، ردکردن DRM و جایگزینی خودکار منابع."""
     target = (query_or_url or "").strip()
     if not target:
@@ -1314,14 +1460,18 @@ def download_audio(query_or_url, out_path=None, fallback_query=None, max_total_s
                     pass
         raise RuntimeError("دانلود از یوتیوب در مهلت مجاز انجام نشد: " + yt_err)
 
-    # ۶) جست‌وجوی متنی عمومی: Parssource -> GFw -> SoundCloud (ضد DRM) -> YouTube
+    # ۶) جست‌وجوی متنی عمومی: اولویت اول و اصلی Parssource smusic (۲۲۰ هزار+ آهنگ)
     errors = []
 
-    if _parssource_ok() and _remaining() >= 8:
+    if (not skip_parssource) and _parssource_ok() and _remaining() >= 8:
         try:
-            return download_via_parssource(target, out_path=out_path, timeout_sec=min(12, int(_remaining())))
+            ps_budget = int(_remaining()) if PARSSOURCE_ONLY else min(26, int(_remaining()))
+            return download_via_parssource(target, out_path=out_path, timeout_sec=ps_budget)
         except Exception as e:
+            print(f"[Parssource] fallback from '{target}': {e}", flush=True)
             errors.append(f"Parssource: {e}")
+            if PARSSOURCE_ONLY:
+                raise RuntimeError(f"دانلود از وب‌سرویس Parssource ناموفق بود: {e}") from e
 
     if _get_gfw_music_search_key() and _remaining() >= 8:
         try:
@@ -1666,7 +1816,7 @@ def download_spotify_audio(query_or_url, out_path=None):
 # ==================== بخش جست‌وجوی Parssource smusic و 8D ====================
 PARSSOURCE_SMUSIC_API = os.getenv("PARSSOURCE_SMUSIC_API", "https://apis.parssource.ir/smusic/").strip().rstrip("/") + "/"
 PARSSOURCE_8D_API = os.getenv("PARSSOURCE_8D_API", "https://apis.parssource.ir/audio-8D/").strip()
-PARSSOURCE_TIMEOUT = float(os.getenv("PARSSOURCE_TIMEOUT", "12") or 12)
+PARSSOURCE_TIMEOUT = float(os.getenv("PARSSOURCE_TIMEOUT", "15") or 15)
 _PARSSOURCE_DOWN_UNTIL = 0.0
 _PARSSOURCE_FAIL_COUNT = 0
 
@@ -1802,7 +1952,8 @@ def _collect_parssource_links(item):
     container_keys = (
         "download_links", "dl_links", "downloads", "links", "qualities",
         "files", "audio_links", "mp3_links", "download_url", "audio_url",
-        "mp3_url", "stream_url", "download", "mp3", "audio",
+        "mp3_url", "stream_url", "direct_link", "direct_url", "music_url",
+        "track_url", "dl", "download", "mp3", "audio",
     )
     for ck in container_keys:
         v = item.get(ck)
@@ -1818,10 +1969,21 @@ def _collect_parssource_links(item):
             elif not page_url:
                 page_url = v.strip()
 
-    # اگر صفحه وب به اشتباه با امتیاز پایین وارد لیست شد اما لینک MP3 واقعی داریم، فقط لینک‌های واقعی را بالا می‌آوریم
-    found.sort(key=lambda x: x[0], reverse=True)
-    audio_urls = [u for _, _, u in found]
-    qualities = list(dict.fromkeys([q for _, q, _ in found if q]))
+    # ۴) اسکن فراگیر سایر فیلدها (اگر نام کلید در آپدیت جدید وب‌سرویس تغییر کرده باشد)
+    if not found:
+        for k, v in item.items():
+            kl = str(k).lower()
+            if kl in _PARSSOURCE_IGNORE_URL_KEYS or kl in _PARSSOURCE_PAGE_KEYS:
+                continue
+            if isinstance(v, (str, dict, list)):
+                _walk(v, str(k))
+
+    # اگر صفحه وب به اشتباه وارد لیست شد ولی لینک صوتی واقعی داریم، فقط لینک‌های واقعی را نگه می‌داریم
+    direct_found = [x for x in found if x[0] >= 45]
+    final_list = direct_found if direct_found else found
+    final_list.sort(key=lambda x: x[0], reverse=True)
+    audio_urls = [u for _, _, u in final_list]
+    qualities = list(dict.fromkeys([q for _, q, _ in final_list if q]))
     return audio_urls, qualities, page_url, cover_url
 
 
@@ -1850,7 +2012,8 @@ def search_parssource_music(query, limit=10, page=1, max_results=None):
         data = _http_get_json(
             f"{PARSSOURCE_SMUSIC_API}?{qs}",
             timeout=PARSSOURCE_TIMEOUT,
-            retries=1,
+            retries=2,
+            proxy_url=_get_parssource_proxy(),
         )
         _mark_parssource_ok()
     except Exception as e:
@@ -1858,28 +2021,35 @@ def search_parssource_music(query, limit=10, page=1, max_results=None):
         _mark_parssource_down(hard=False)
         return []
 
-    items = data if isinstance(data, list) else []
-    if isinstance(data, dict):
-        for k in ("results", "data", "items", "songs", "tracks", "musics", "music", "result"):
-            v = data.get(k)
-            if isinstance(v, list):
-                items = v
-                break
-            if isinstance(v, dict):
-                for kk in ("results", "items", "songs", "tracks", "musics", "music", "list"):
-                    if isinstance(v.get(kk), list):
-                        items = v[kk]
-                        break
-                if items:
-                    break
+    def _find_track_list(obj, depth=0):
+        if depth > 3:
+            return []
+        if isinstance(obj, list):
+            if any(isinstance(el, dict) for el in obj):
+                return obj
+            return []
+        if isinstance(obj, dict):
+            for k in ("results", "data", "items", "songs", "tracks", "musics", "music", "result", "response", "search", "list"):
+                if k in obj:
+                    found_l = _find_track_list(obj[k], depth + 1)
+                    if found_l:
+                        return found_l
+            for v in obj.values():
+                if isinstance(v, (list, dict)):
+                    found_l = _find_track_list(v, depth + 1)
+                    if found_l:
+                        return found_l
+        return []
+
+    items = _find_track_list(data)
 
     results = []
     seen_keys = set()
     for item in items:
         if not isinstance(item, dict):
             continue
-        title = (item.get("title") or item.get("name") or item.get("song") or item.get("track") or "").strip()
-        artist = item.get("artist") or item.get("singer") or item.get("author") or ""
+        title = str(item.get("title") or item.get("name") or item.get("song") or item.get("track") or item.get("عنوان") or "").strip()
+        artist = item.get("artist") or item.get("singer") or item.get("author") or item.get("خواننده") or ""
         if isinstance(artist, dict):
             artist = artist.get("name") or artist.get("title") or ""
         elif isinstance(artist, list):
@@ -1940,8 +2110,37 @@ def search_parssource_music(query, limit=10, page=1, max_results=None):
             break
 
     if results:
+        print(f"[Parssource smusic] OK: {len(results)} results for '{clean_q}' (page={eff_page})", flush=True)
         _cache_set(_PARSSOURCE_SEARCH_CACHE, cache_key, [dict(x) for x in results], ttl=300)
+    else:
+        print(f"[Parssource smusic] 0 parsed results for '{clean_q}' (raw keys={list(data.keys())[:8] if isinstance(data, dict) else type(data).__name__})", flush=True)
     return results
+
+
+def test_parssource_api(query="محسن چاوشی"):
+    """تست مستقیم و زنده وب‌سرویس apis.parssource.ir/smusic برای عیب‌یابی فوری روی سرور."""
+    t0 = time.monotonic()
+    clean_q = (query or "محسن چاوشی").strip()
+    qs = urllib.parse.urlencode({"q": clean_q, "limit": 5, "page": 1})
+    ep = f"{PARSSOURCE_SMUSIC_API}?{qs}"
+    try:
+        raw = _http_get_json(ep, timeout=PARSSOURCE_TIMEOUT, retries=1, proxy_url=_get_parssource_proxy())
+        ms = int((time.monotonic() - t0) * 1000)
+        parsed = search_parssource_music(clean_q, limit=5, page=1)
+        keys = list(raw.keys())[:8] if isinstance(raw, dict) else [type(raw).__name__]
+        first = parsed[0] if parsed else None
+        return {
+            "ok": True,
+            "ms": ms,
+            "count": len(parsed),
+            "raw_keys": keys,
+            "first_title": first.get("title") if first else "",
+            "first_site": first.get("site") if first else "",
+            "first_qualities": first.get("qualities") if first else [],
+            "first_has_mp3": bool(first and first.get("url")),
+        }
+    except Exception as e:
+        return {"ok": False, "ms": int((time.monotonic() - t0) * 1000), "error": str(e)}
 
 
 def search_8d_music(query, limit=8, page=1):
@@ -2076,9 +2275,10 @@ def download_8d_audio(query_or_url, out_path=None, fallback_query=None, alt_urls
 
 
 # ==================== موتور پخش رادیو زنده (Radio-Browser + ایستگاه‌های منتخب + بافر دوگانه ضدقفل) ====================
-RADIO_BITRATE = os.getenv("RADIO_BITRATE", "192k").strip() or "192k"
-RADIO_START_BUFFER_SECONDS = max(8, min(60, int(os.getenv("RADIO_START_BUFFER_SECONDS", "15") or 15)))
-RADIO_BUFFER_SECONDS = max(20, min(180, int(os.getenv("RADIO_BUFFER_SECONDS", "45") or 45)))
+RADIO_BITRATE = os.getenv("RADIO_BITRATE", "128k").strip() or "128k"
+RADIO_PREBUFFER_KB = max(24, min(256, int(os.getenv("RADIO_PREBUFFER_KB", "64") or 64)))
+RADIO_START_BUFFER_SECONDS = max(15, min(60, int(os.getenv("RADIO_START_BUFFER_SECONDS", "25") or 25)))
+RADIO_BUFFER_SECONDS = max(15, min(120, int(os.getenv("RADIO_BUFFER_SECONDS", "25") or 25)))
 _RADIO_CUSTOM_MIRROR = os.getenv("RADIO_BROWSER_API", "").strip().rstrip("/")
 RADIO_BROWSER_MIRRORS = tuple(
     dict.fromkeys(
@@ -2176,6 +2376,486 @@ DEFAULT_RADIO_STATIONS = (
         "keywords": ("defcon", "coding", "focus", "تمرکز", "برنامه نویسی"),
     },
 )
+
+
+# ==================== کاتالوگ کامل ۱۰۴ شبکه رادیو و رادیو نما (صداوسیما / ایران‌صدا) ====================
+IRIB_RADIO_CATALOG = (
+    # --- شبکه‌های سراسری و تخصصی (۱ تا ۱۷) ---
+    {"id": 1, "title": "رادیو جوان", "slug": "javan", "ch": 12, "kind": "radio", "aliases": ("جوان", "radio javan", "irib javan"), "rb": ("IRIB Radio Javan", "Radio Javan")},
+    {"id": 2, "title": "رادیو ایران", "slug": "iran", "ch": 11, "kind": "radio", "aliases": ("ایران", "radio iran", "irib iran"), "rb": ("IRIB Radio Iran", "Radio Iran")},
+    {"id": 3, "title": "رادیو ورزش", "slug": "varzesh", "ch": 14, "kind": "radio", "aliases": ("ورزش", "radio varzesh"), "rb": ("IRIB Radio Varzesh", "Radio Varzesh")},
+    {"id": 4, "title": "رادیو سلامت", "slug": "salamat", "ch": 19, "kind": "radio", "aliases": ("سلامت", "radio salamat"), "rb": ("IRIB Radio Salamat", "Radio Salamat")},
+    {"id": 5, "title": "رادیو فرهنگ", "slug": "farhang", "ch": 15, "kind": "radio", "aliases": ("فرهنگ", "radio farhang"), "rb": ("IRIB Radio Farhang", "Radio Farhang")},
+    {"id": 6, "title": "رادیو معارف", "slug": "maaref", "ch": 16, "kind": "radio", "aliases": ("معارف", "radio maaref"), "rb": ("IRIB Radio Maaref", "Radio Maaref")},
+    {"id": 7, "title": "رادیو پیام", "slug": "payam", "ch": 13, "kind": "radio", "aliases": ("پیام", "radio payam"), "rb": ("IRIB Radio Payam", "Radio Payam")},
+    {"id": 8, "title": "رادیو اقتصاد", "slug": "eghtesad", "ch": 18, "kind": "radio", "aliases": ("اقتصاد", "radio eghtesad"), "rb": ("IRIB Radio Eghtesad", "Radio Eghtesad")},
+    {"id": 9, "title": "رادیو آوا", "slug": "ava", "ch": 22, "kind": "radio", "aliases": ("آوا", "اوا", "radio ava"), "rb": ("IRIB Radio Ava", "Radio Ava")},
+    {"id": 10, "title": "رادیو صبا", "slug": "saba", "ch": 24, "kind": "radio", "aliases": ("صبا", "radio saba"), "rb": ("IRIB Radio Saba", "Radio Saba")},
+    {"id": 11, "title": "رادیو قرآن", "slug": "quran", "ch": 17, "kind": "radio", "aliases": ("قرآن", "قران", "radio quran"), "rb": ("IRIB Radio Quran", "Radio Quran")},
+    {"id": 12, "title": "رادیو نمایش", "slug": "namayesh", "ch": 23, "kind": "radio", "aliases": ("نمایش", "radio namayesh"), "rb": ("IRIB Radio Namayesh", "Radio Namayesh")},
+    {"id": 13, "title": "رادیو تهران", "slug": "tehran", "ch": 20, "kind": "radio", "aliases": ("تهران", "radio tehran"), "rb": ("IRIB Radio Tehran", "Radio Tehran")},
+    {"id": 14, "title": "رادیو گفتگو", "slug": "goftogoo", "ch": 21, "kind": "radio", "aliases": ("گفتگو", "گفت و گو", "گفت‌وگو", "radio goftogoo"), "rb": ("IRIB Radio Goftogoo", "Radio Goftogoo")},
+    {"id": 15, "title": "رادیو ترتیل", "slug": "tartil", "ch": 26, "kind": "radio", "aliases": ("ترتیل", "radio tartil"), "rb": ("IRIB Radio Tartil", "Radio Tartil")},
+    {"id": 16, "title": "رادیو تلاوت", "slug": "telavat", "ch": 25, "kind": "radio", "aliases": ("تلاوت", "radio telavat"), "rb": ("IRIB Radio Telavat", "Radio Telavat")},
+    {"id": 17, "title": "رادیو مقاومت", "slug": "moghavemat", "ch": 27, "kind": "radio", "aliases": ("مقاومت", "radio moghavemat"), "rb": ("IRIB Radio Moghavemat", "Moghavemat")},
+    # --- شبکه‌های استانی (۱۸ تا ۵۰) ---
+    {"id": 18, "title": "رادیو خوزستان", "slug": "khozestan", "ch": 0, "kind": "radio", "aliases": ("خوزستان", "اهواز", "khozestan", "khuzestan"), "rb": ("Khuzestan", "Khozestan", "Ahvaz")},
+    {"id": 19, "title": "رادیو مازندران", "slug": "mazandaran", "ch": 0, "kind": "radio", "aliases": ("مازندران", "ساری", "mazandaran"), "rb": ("Mazandaran", "Sari")},
+    {"id": 20, "title": "رادیو گلستان", "slug": "golestan", "ch": 0, "kind": "radio", "aliases": ("گلستان", "گرگان", "golestan"), "rb": ("Golestan", "Gorgan")},
+    {"id": 21, "title": "رادیو آذربایجان شرقی", "slug": "azarbayjansharghi", "ch": 0, "kind": "radio", "aliases": ("آذربایجان شرقی", "اذربایجان شرقی", "تبریز", "tabriz"), "rb": ("Tabriz", "East Azerbaijan", "Azarbayjan")},
+    {"id": 22, "title": "رادیو آذربایجان غربی", "slug": "azarbayjangharbi", "ch": 0, "kind": "radio", "aliases": ("آذربایجان غربی", "اذربایجان غربی", "ارومیه", "urmia"), "rb": ("Urmia", "West Azerbaijan")},
+    {"id": 23, "title": "رادیو کرمان", "slug": "kerman", "ch": 0, "kind": "radio", "aliases": ("کرمان", "kerman"), "rb": ("Kerman",)},
+    {"id": 24, "title": "رادیو گیلان", "slug": "gilan", "ch": 0, "kind": "radio", "aliases": ("گیلان", "رشت", "gilan", "guilan"), "rb": ("Gilan", "Guilan", "Rasht")},
+    {"id": 25, "title": "رادیو کیش", "slug": "kish", "ch": 0, "kind": "radio", "aliases": ("کیش", "kish"), "rb": ("Kish",)},
+    {"id": 26, "title": "رادیو البرز", "slug": "alborz", "ch": 0, "kind": "radio", "aliases": ("البرز", "کرج", "alborz"), "rb": ("Alborz", "Karaj")},
+    {"id": 27, "title": "رادیو کردستان", "slug": "kordestan", "ch": 0, "kind": "radio", "aliases": ("کردستان", "سنندج", "kordestan", "kurdistan"), "rb": ("Kordestan", "Kurdistan", "Sanandaj")},
+    {"id": 28, "title": "رادیو یزد", "slug": "yazd", "ch": 0, "kind": "radio", "aliases": ("یزد", "yazd"), "rb": ("Yazd",)},
+    {"id": 29, "title": "رادیو ایلام", "slug": "ilam", "ch": 0, "kind": "radio", "aliases": ("ایلام", "ilam"), "rb": ("Ilam",)},
+    {"id": 30, "title": "رادیو آبادان", "slug": "abadan", "ch": 0, "kind": "radio", "aliases": ("آبادان", "ابادان", "abadan"), "rb": ("Abadan",)},
+    {"id": 31, "title": "رادیو اصفهان", "slug": "esfahan", "ch": 0, "kind": "radio", "aliases": ("اصفهان", "esfahan", "isfahan"), "rb": ("Isfahan", "Esfahan")},
+    {"id": 32, "title": "رادیو اردبیل", "slug": "ardabil", "ch": 0, "kind": "radio", "aliases": ("اردبیل", "ardabil"), "rb": ("Ardabil",)},
+    {"id": 33, "title": "رادیو بوشهر", "slug": "bushehr", "ch": 0, "kind": "radio", "aliases": ("بوشهر", "bushehr"), "rb": ("Bushehr",)},
+    {"id": 34, "title": "رادیو دنا", "slug": "dena", "ch": 0, "kind": "radio", "aliases": ("دنا", "یاسوج", "کهگیلویه", "dena", "yasuj"), "rb": ("Dena", "Yasuj")},
+    {"id": 35, "title": "رادیو خراسان شمالی", "slug": "khorasanshomali", "ch": 0, "kind": "radio", "aliases": ("خراسان شمالی", "بجنورد", "bojnord"), "rb": ("North Khorasan", "Bojnord")},
+    {"id": 36, "title": "رادیو خلیج فارس", "slug": "khalijefars", "ch": 0, "kind": "radio", "aliases": ("خلیج فارس", "هرمزگان", "بندرعباس", "hormozgan"), "rb": ("Khalij Fars", "Hormozgan", "Bandar Abbas")},
+    {"id": 37, "title": "رادیو مرکزی", "slug": "markazi", "ch": 0, "kind": "radio", "aliases": ("مرکزی", "اراک", "markazi", "arak"), "rb": ("Markazi", "Arak")},
+    {"id": 38, "title": "رادیو زنجان", "slug": "zanjan", "ch": 0, "kind": "radio", "aliases": ("زنجان", "zanjan"), "rb": ("Zanjan",)},
+    {"id": 39, "title": "رادیو همدان", "slug": "hamedan", "ch": 0, "kind": "radio", "aliases": ("همدان", "hamedan", "hamadan"), "rb": ("Hamedan", "Hamadan")},
+    {"id": 40, "title": "رادیو فارس", "slug": "fars", "ch": 0, "kind": "radio", "aliases": ("فارس", "شیراز", "fars", "shiraz"), "rb": ("Fars", "Shiraz")},
+    {"id": 41, "title": "رادیو خراسان رضوی", "slug": "khorasanrazavi", "ch": 0, "kind": "radio", "aliases": ("خراسان رضوی", "مشهد", "mashhad", "razavi"), "rb": ("Khorasan Razavi", "Mashhad")},
+    {"id": 42, "title": "رادیو خراسان جنوبی", "slug": "khorasanjonobi", "ch": 0, "kind": "radio", "aliases": ("خراسان جنوبی", "بیرجند", "birjand"), "rb": ("South Khorasan", "Birjand")},
+    {"id": 43, "title": "رادیو مهاباد", "slug": "mahabad", "ch": 0, "kind": "radio", "aliases": ("مهاباد", "mahabad"), "rb": ("Mahabad",)},
+    {"id": 44, "title": "رادیو کرمانشاه", "slug": "kermanshah", "ch": 0, "kind": "radio", "aliases": ("کرمانشاه", "kermanshah"), "rb": ("Kermanshah",)},
+    {"id": 45, "title": "رادیو سیستان و بلوچستان", "slug": "sistan", "ch": 0, "kind": "radio", "aliases": ("سیستان و بلوچستان", "سیستان", "بلوچستان", "زاهدان", "sistan"), "rb": ("Sistan", "Zahedan")},
+    {"id": 46, "title": "رادیو قزوین", "slug": "qazvin", "ch": 0, "kind": "radio", "aliases": ("قزوین", "qazvin"), "rb": ("Qazvin",)},
+    {"id": 47, "title": "رادیو قم", "slug": "qom", "ch": 0, "kind": "radio", "aliases": ("قم", "qom"), "rb": ("Qom",)},
+    {"id": 48, "title": "رادیو سمنان", "slug": "semnan", "ch": 0, "kind": "radio", "aliases": ("سمنان", "semnan"), "rb": ("Semnan",)},
+    {"id": 49, "title": "رادیو لرستان", "slug": "lorestan", "ch": 0, "kind": "radio", "aliases": ("لرستان", "خرم آباد", "lorestan"), "rb": ("Lorestan",)},
+    {"id": 50, "title": "رادیو چهارمحال بختیاری", "slug": "chaharmahal", "ch": 0, "kind": "radio", "aliases": ("چهارمحال بختیاری", "چهارمحال و بختیاری", "شهرکرد", "chaharmahal"), "rb": ("Chaharmahal", "Shahrekord")},
+    # --- شبکه‌های برون‌مرزی (۵۱ تا ۵۹) ---
+    {"id": 51, "title": "رادیو دری", "slug": "dari", "ch": 0, "kind": "radio", "aliases": ("دری", "dari", "pars today dari"), "rb": ("Pars Today Dari", "Radio Dari")},
+    {"id": 52, "title": "رادیو برونمرزی", "slug": "boronmarzi1", "ch": 0, "kind": "radio", "aliases": ("برونمرزی", "برون مرزی", "برونمرزی 1", "برون‌مرزی"), "rb": ("Pars Today", "IRIB World Service")},
+    {"id": 53, "title": "رادیو برونمرزی ۲", "slug": "boronmarzi2", "ch": 0, "kind": "radio", "aliases": ("برونمرزی 2", "برون مرزی 2", "برونمرزی ۲"), "rb": ("Pars Today", "IRIB World Service")},
+    {"id": 54, "title": "رادیو برونمرزی ۳", "slug": "boronmarzi3", "ch": 0, "kind": "radio", "aliases": ("برونمرزی 3", "برون مرزی 3", "برونمرزی ۳"), "rb": ("Pars Today", "IRIB World Service")},
+    {"id": 55, "title": "رادیو برونمرزی ۴", "slug": "boronmarzi4", "ch": 0, "kind": "radio", "aliases": ("برونمرزی 4", "برون مرزی 4", "برونمرزی ۴"), "rb": ("Pars Today", "IRIB World Service")},
+    {"id": 56, "title": "رادیو برونمرزی ۵", "slug": "boronmarzi5", "ch": 0, "kind": "radio", "aliases": ("برونمرزی 5", "برون مرزی 5", "برونمرزی ۵"), "rb": ("Pars Today", "IRIB World Service")},
+    {"id": 57, "title": "رادیو برونمرزی ۶", "slug": "boronmarzi6", "ch": 0, "kind": "radio", "aliases": ("برونمرزی 6", "برون مرزی 6", "برونمرزی ۶"), "rb": ("Pars Today", "IRIB World Service")},
+    {"id": 58, "title": "رادیو برونمرزی (تبریز)", "slug": "boronmarzi-tabriz", "ch": 0, "kind": "radio", "aliases": ("برونمرزی تبریز", "برونمرزی (تبریز)"), "rb": ("Tabriz", "Pars Today Azeri")},
+    {"id": 59, "title": "رادیو برونمرزی (رضوی)", "slug": "boronmarzi-razavi", "ch": 0, "kind": "radio", "aliases": ("برونمرزی رضوی", "برونمرزی (رضوی)"), "rb": ("Mashhad", "Pars Today Dari")},
+    # --- شبکه‌های رادیو نما (۶۰ تا ۱۰۴) ---
+    {"id": 60, "title": "نمای قرآن", "slug": "quran", "ch": 17, "kind": "nama", "aliases": ("رادیو نمای قرآن", "نمای قران"), "rb": ("IRIB Radio Quran", "Radio Quran")},
+    {"id": 61, "title": "نمای ترتیل", "slug": "tartil", "ch": 26, "kind": "nama", "aliases": ("رادیو نمای ترتیل",), "rb": ("IRIB Radio Tartil", "Radio Tartil")},
+    {"id": 62, "title": "نمای گفت و گو", "slug": "goftogoo", "ch": 21, "kind": "nama", "aliases": ("نمای گفتگو", "نمای گفت‌وگو", "رادیو نمای گفتگو"), "rb": ("IRIB Radio Goftogoo", "Radio Goftogoo")},
+    {"id": 63, "title": "نمای تلاوت", "slug": "telavat", "ch": 25, "kind": "nama", "aliases": ("رادیو نمای تلاوت",), "rb": ("IRIB Radio Telavat", "Radio Telavat")},
+    {"id": 64, "title": "نمای صبا", "slug": "saba", "ch": 24, "kind": "nama", "aliases": ("رادیو نمای صبا",), "rb": ("IRIB Radio Saba", "Radio Saba")},
+    {"id": 65, "title": "نمای نمایش", "slug": "namayesh", "ch": 23, "kind": "nama", "aliases": ("رادیو نمای نمایش",), "rb": ("IRIB Radio Namayesh", "Radio Namayesh")},
+    {"id": 66, "title": "نمای آوا", "slug": "ava", "ch": 22, "kind": "nama", "aliases": ("نمای اوا", "رادیو نمای آوا"), "rb": ("IRIB Radio Ava", "Radio Ava")},
+    {"id": 67, "title": "نمای تهران", "slug": "tehran", "ch": 20, "kind": "nama", "aliases": ("رادیو نمای تهران",), "rb": ("IRIB Radio Tehran", "Radio Tehran")},
+    {"id": 68, "title": "نمای اقتصاد", "slug": "eghtesad", "ch": 18, "kind": "nama", "aliases": ("رادیو نمای اقتصاد",), "rb": ("IRIB Radio Eghtesad", "Radio Eghtesad")},
+    {"id": 69, "title": "نمای ورزش", "slug": "varzesh", "ch": 14, "kind": "nama", "aliases": ("رادیو نمای ورزش",), "rb": ("IRIB Radio Varzesh", "Radio Varzesh")},
+    {"id": 70, "title": "نمای سلامت", "slug": "salamat", "ch": 19, "kind": "nama", "aliases": ("رادیو نمای سلامت",), "rb": ("IRIB Radio Salamat", "Radio Salamat")},
+    {"id": 71, "title": "نمای فرهنگ", "slug": "farhang", "ch": 15, "kind": "nama", "aliases": ("رادیو نمای فرهنگ",), "rb": ("IRIB Radio Farhang", "Radio Farhang")},
+    {"id": 72, "title": "نمای معارف", "slug": "maaref", "ch": 16, "kind": "nama", "aliases": ("رادیو نمای معارف",), "rb": ("IRIB Radio Maaref", "Radio Maaref")},
+    {"id": 73, "title": "نمای جوان", "slug": "javan", "ch": 12, "kind": "nama", "aliases": ("رادیو نمای جوان",), "rb": ("IRIB Radio Javan", "Radio Javan")},
+    {"id": 74, "title": "نمای پیام", "slug": "payam", "ch": 13, "kind": "nama", "aliases": ("رادیو نمای پیام",), "rb": ("IRIB Radio Payam", "Radio Payam")},
+    {"id": 75, "title": "نمای ایران", "slug": "iran", "ch": 11, "kind": "nama", "aliases": ("رادیو نمای ایران",), "rb": ("IRIB Radio Iran", "Radio Iran")},
+    {"id": 76, "title": "نمای زیارت", "slug": "ziarat", "ch": 0, "kind": "nama", "aliases": ("زیارت", "رادیو زیارت", "رادیو نمای زیارت"), "rb": ("Ziarat", "IRIB Radio Ziarat")},
+    {"id": 77, "title": "نمای خراسان جنوبی", "slug": "khorasanjonobi", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای خراسان جنوبی",), "rb": ("South Khorasan", "Birjand")},
+    {"id": 78, "title": "نمای خلیج فارس", "slug": "khalijefars", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای خلیج فارس",), "rb": ("Khalij Fars", "Hormozgan")},
+    {"id": 79, "title": "نمای فارس", "slug": "fars", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای فارس",), "rb": ("Fars", "Shiraz")},
+    {"id": 80, "title": "نمای خوزستان", "slug": "khozestan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای خوزستان",), "rb": ("Khuzestan", "Ahvaz")},
+    {"id": 81, "title": "نمای اصفهان", "slug": "esfahan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای اصفهان",), "rb": ("Isfahan", "Esfahan")},
+    {"id": 82, "title": "نمای قزوین", "slug": "qazvin", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای قزوین",), "rb": ("Qazvin",)},
+    {"id": 83, "title": "نمای ایلام", "slug": "ilam", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای ایلام",), "rb": ("Ilam",)},
+    {"id": 84, "title": "نمای گلستان", "slug": "golestan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای گلستان",), "rb": ("Golestan",)},
+    {"id": 85, "title": "نمای دنا (یاسوج)", "slug": "dena", "ch": 0, "kind": "nama", "aliases": ("نمای دنا", "نمای یاسوج", "رادیو نمای دنا"), "rb": ("Dena", "Yasuj")},
+    {"id": 86, "title": "نمای خراسان رضوی", "slug": "khorasanrazavi", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای خراسان رضوی",), "rb": ("Khorasan Razavi", "Mashhad")},
+    {"id": 87, "title": "نمای البرز", "slug": "alborz", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای البرز",), "rb": ("Alborz", "Karaj")},
+    {"id": 88, "title": "نمای آبادان", "slug": "abadan", "ch": 0, "kind": "nama", "aliases": ("نمای ابادان", "رادیو نمای آبادان"), "rb": ("Abadan",)},
+    {"id": 89, "title": "نمای مازندران", "slug": "mazandaran", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای مازندران",), "rb": ("Mazandaran",)},
+    {"id": 90, "title": "نمای کرمانشاه", "slug": "kermanshah", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای کرمانشاه",), "rb": ("Kermanshah",)},
+    {"id": 91, "title": "نمای اردبیل", "slug": "ardabil", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای اردبیل",), "rb": ("Ardabil",)},
+    {"id": 92, "title": "نمای چهارمحال بختیاری", "slug": "chaharmahal", "ch": 0, "kind": "nama", "aliases": ("نمای چهارمحال و بختیاری", "رادیو نمای چهارمحال بختیاری"), "rb": ("Chaharmahal",)},
+    {"id": 93, "title": "نمای کرمان", "slug": "kerman", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای کرمان",), "rb": ("Kerman",)},
+    {"id": 94, "title": "نمای بوشهر", "slug": "bushehr", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای بوشهر",), "rb": ("Bushehr",)},
+    {"id": 95, "title": "نمای سمنان", "slug": "semnan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای سمنان",), "rb": ("Semnan",)},
+    {"id": 96, "title": "نمای خراسان شمالی", "slug": "khorasanshomali", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای خراسان شمالی",), "rb": ("North Khorasan",)},
+    {"id": 97, "title": "نمای زنجان", "slug": "zanjan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای زنجان",), "rb": ("Zanjan",)},
+    {"id": 98, "title": "نمای سیستان و بلوچستان", "slug": "sistan", "ch": 0, "kind": "nama", "aliases": ("نمای سیستان", "رادیو نمای سیستان و بلوچستان"), "rb": ("Sistan", "Zahedan")},
+    {"id": 99, "title": "نمای قم", "slug": "qom", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای قم",), "rb": ("Qom",)},
+    {"id": 100, "title": "نمای گیلان", "slug": "gilan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای گیلان",), "rb": ("Gilan", "Rasht")},
+    {"id": 101, "title": "نمای لرستان", "slug": "lorestan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای لرستان",), "rb": ("Lorestan",)},
+    {"id": 102, "title": "نمای یزد", "slug": "yazd", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای یزد",), "rb": ("Yazd",)},
+    {"id": 103, "title": "نمای مرکزی", "slug": "markazi", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای مرکزی",), "rb": ("Markazi", "Arak")},
+    {"id": 104, "title": "رادیو نمای مقاومت (استودیو)", "slug": "moghavemat", "ch": 27, "kind": "nama", "aliases": ("نمای مقاومت", "مقاومت استودیو", "رادیو نمای مقاومت"), "rb": ("IRIB Radio Moghavemat", "Moghavemat")},
+)
+
+_IRANSEDA_DIR_CACHE = {"exp": 0.0, "by_norm": {}, "by_ch": {}}
+_IRANSEDA_STREAM_CACHE = {}
+_RB_IR_POOL_CACHE = {"exp": 0.0, "items": []}
+
+
+def _norm_fa_radio(text):
+    s = str(text or "").strip().lower()
+    s = s.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹يك‌", "0123456789یک "))
+    s = s.replace("آ", "ا").replace("أ", "ا").replace("إ", "ا").replace("ة", "ه").replace("ؤ", "و")
+    s = re.sub(r"[()\[\]«»ـ\-_.:،,/]+", " ", s)
+    return _RE_MULTI_SPACE.sub(" ", s).strip()
+
+
+def _get_radio_proxy():
+    """پروکسی اختصاصی رادیو ایران (برای عبور از محدودیت IP خارج از کشور روی ایران‌صدا در Railway)."""
+    return (os.getenv("RADIO_PROXY") or os.getenv("IRAN_PROXY") or "").strip()
+
+
+def _urlopen_radio(req_or_url, timeout=6):
+    proxy = _get_radio_proxy()
+    if proxy and proxy.startswith(("http://", "https://")):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        return opener.open(req_or_url, timeout=timeout)
+    return urllib.request.urlopen(req_or_url, timeout=timeout)
+
+
+def _load_env_irib_stream_map():
+    """خواندن نقشه اختیاری لینک‌های مستقیم از متغیر محیطی IRIB_STREAM_MAP (JSON)."""
+    raw = (os.getenv("IRIB_STREAM_MAP") or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return {_norm_fa_radio(k): str(v).strip() for k, v in parsed.items() if str(v or "").strip().startswith(("http://", "https://"))}
+    except Exception:
+        pass
+    return {}
+
+
+def get_irib_radio_catalog(custom_stations=None, category="all"):
+    """فهرست کامل ۱۰۴ ایستگاه رادیو و رادیو نما (به‌همراه ایستگاه‌های سفارشی اضافه)."""
+    custom_override = {}
+    extra_custom = []
+    for st in (custom_stations or []):
+        if not isinstance(st, dict):
+            continue
+        name = (st.get("name") or st.get("title") or "").strip()
+        url = (st.get("url") or "").strip()
+        if not name or not url:
+            continue
+        norm_n = _norm_fa_radio(name)
+        custom_override[norm_n] = url
+        extra_custom.append((norm_n, name, url))
+
+    env_map = _load_env_irib_stream_map()
+    matched_custom_norms = set()
+    results = []
+
+    for item in IRIB_RADIO_CATALOG:
+        if category == "nama" and item["kind"] != "nama":
+            continue
+        if category == "provincial" and not (18 <= item["id"] <= 50):
+            continue
+        if category == "national" and item["id"] > 17:
+            continue
+
+        norm_title = _norm_fa_radio(item["title"])
+        direct_url = custom_override.get(norm_title) or env_map.get(norm_title) or env_map.get(str(item["id"])) or ""
+        if norm_title in custom_override:
+            matched_custom_norms.add(norm_title)
+        if not direct_url:
+            for al in item.get("aliases", ()):
+                na = _norm_fa_radio(al)
+                if na in custom_override:
+                    direct_url = custom_override[na]
+                    matched_custom_norms.add(na)
+                    break
+                if na in env_map:
+                    direct_url = env_map[na]
+                    break
+
+        results.append({
+            "id": item["id"],
+            "irib_id": item["id"],
+            "title": item["title"],
+            "slug": item["slug"],
+            "ch": item["ch"],
+            "kind": item["kind"],
+            "aliases": item.get("aliases", ()),
+            "rb": item.get("rb", ()),
+            "url": direct_url,
+            "duration": 0,
+            "source": "IRIB Radio",
+            "is_radio": True,
+            "is_irib": True,
+            "genre": "رادیو نما 📺" if item["kind"] == "nama" else "صداوسیما 🇮🇷",
+            "country": "Iran",
+            "bitrate": 128,
+        })
+
+    if category == "all":
+        next_id = len(IRIB_RADIO_CATALOG) + 1
+        for norm_n, name, url in extra_custom:
+            if norm_n in matched_custom_norms:
+                continue
+            results.append({
+                "id": next_id,
+                "title": name,
+                "url": url,
+                "duration": 0,
+                "source": "Radio",
+                "is_radio": True,
+                "is_irib": False,
+                "genre": "سفارشی ⭐",
+                "country": "",
+                "bitrate": 0,
+            })
+            next_id += 1
+
+    return results
+
+
+def get_irib_station_by_id(station_id, custom_stations=None):
+    try:
+        sid = int(station_id)
+    except (TypeError, ValueError):
+        return None
+    for st in get_irib_radio_catalog(custom_stations=custom_stations, category="all"):
+        if st["id"] == sid:
+            return st
+    return None
+
+
+def match_irib_stations(query, custom_stations=None, max_results=10):
+    """تطبیق هوشمند نام فارسی/انگلیسی یا شماره با کاتالوگ ۱۰۴ شبکه رادیو و رادیو نما."""
+    q_raw = (query or "").strip()
+    if not q_raw:
+        return []
+    q_norm = _norm_fa_radio(q_raw)
+    q_no_prefix = re.sub(r"^(?:رادیو\s+نمای|رادیو|نمای)\s+", "", q_norm).strip()
+    wants_nama = ("نما" in q_norm)
+
+    scored = []
+    for st in get_irib_radio_catalog(custom_stations=custom_stations, category="all"):
+        t_norm = _norm_fa_radio(st["title"])
+        t_no_prefix = re.sub(r"^(?:رادیو\s+نمای|رادیو|نمای)\s+", "", t_norm).strip()
+        is_nama = st.get("kind") == "nama"
+        aliases = [_norm_fa_radio(a) for a in st.get("aliases", ())]
+
+        score = 0
+        if q_norm == t_norm:
+            score = 1000
+        elif q_norm in aliases:
+            score = 920
+        elif q_no_prefix and q_no_prefix == t_no_prefix:
+            score = 880 if (wants_nama == is_nama) else 720
+        elif t_norm.startswith(q_norm):
+            score = 800
+        elif q_norm in t_norm:
+            score = 700
+        elif any(q_norm in a or a == q_no_prefix for a in aliases if a):
+            score = 640
+        elif q_no_prefix and len(q_no_prefix) >= 2 and q_no_prefix in t_no_prefix:
+            score = 580
+
+        if score > 0:
+            if wants_nama and is_nama:
+                score += 120
+            elif (not wants_nama) and (not is_nama):
+                score += 90
+            scored.append((score, -int(st["id"]), st))
+
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [st for _, _, st in scored[: int(max_results)]]
+
+
+def _extract_stream_urls_from_html(page_html, base_url=""):
+    """استخراج تمام لینک‌های زنده .m3u8 / .mp3 / .aac از HTML یا JS صفحات رسمی ایران‌صدا."""
+    text = str(page_html or "").replace("\\/", "/")
+    raw_links = re.findall(
+        r"""(?:https?:)?//[^\s"'<>\\]+\.(?:m3u8|mp3|aac|ogg)(?:\?[^\s"'<>\\]*)?""",
+        text,
+        re.I,
+    )
+    found, seen = [], set()
+    for raw in raw_links:
+        link = html.unescape(raw).strip()
+        if link.startswith("//"):
+            link = "https:" + link
+        if not link.startswith(("http://", "https://")) or link in seen:
+            continue
+        low = link.lower()
+        if any(bad in low for bad in (".js", ".css", "promo", "teaser", "ad.", "logo")):
+            continue
+        seen.add(link)
+        found.append(link)
+    return found
+
+
+def _fetch_iranseda_directory():
+    """دریافت و کش ۳۰ دقیقه‌ای فهرست زنده کانال‌های رسمی از صفحات ایران‌صدا."""
+    now = time.time()
+    with _STATE_LOCK:
+        if _IRANSEDA_DIR_CACHE["exp"] > now:
+            return _IRANSEDA_DIR_CACHE["by_norm"], _IRANSEDA_DIR_CACHE["by_ch"]
+
+    by_norm, by_ch = {}, {}
+    headers = {"User-Agent": UA_DESKTOP, "Accept-Encoding": "gzip", "Accept-Language": "fa-IR,fa;q=0.9"}
+    for page_url in (
+        "https://radio.iranseda.ir/",
+        "https://radio.iranseda.ir/live/",
+        "https://radio.iranseda.ir/RadioNama/",
+    ):
+        try:
+            req = urllib.request.Request(page_url, headers=headers)
+            with _urlopen_radio(req, timeout=5) as resp:
+                phtml = _read_http_text(resp)
+            # استخراج لینک‌های کانال شامل ch=XX و عنوان فارسی آن‌ها
+            for m in re.finditer(r'href=["\']([^"\']*?(?:ch|CH)=(\d+)[^"\']*)["\'][^>]*>(.*?)</a>', phtml, re.I | re.S):
+                ch_num = int(m.group(2))
+                title_txt = _strip_tags(m.group(3))
+                norm_t = _norm_fa_radio(title_txt)
+                if norm_t:
+                    by_norm[norm_t] = ch_num
+                by_ch.setdefault(ch_num, set())
+            # استخراج هرگونه لینک مستقیم m3u8/mp3 جاسازی‌شده در JSON صفحه
+            for stream_u in _extract_stream_urls_from_html(phtml, base_url=page_url):
+                by_ch.setdefault(0, set()).add(stream_u)
+        except Exception:
+            continue
+
+    with _STATE_LOCK:
+        _IRANSEDA_DIR_CACHE["exp"] = now + 1800
+        _IRANSEDA_DIR_CACHE["by_norm"] = by_norm
+        _IRANSEDA_DIR_CACHE["by_ch"] = by_ch
+    return by_norm, by_ch
+
+
+def _fetch_iranseda_player_streams(ch_num):
+    """استخراج لینک زنده (HLS/MP3) از صفحه رسمی پخش‌کننده ایران‌صدا برای یک کانال."""
+    if not ch_num or int(ch_num) <= 0:
+        return []
+    key = ("ch", int(ch_num))
+    cached = _cache_get(_IRANSEDA_STREAM_CACHE, key)
+    if cached is not None:
+        return [u for u in cached if not is_radio_url_dead(u)]
+
+    headers = {"User-Agent": UA_DESKTOP, "Accept-Encoding": "gzip", "Accept-Language": "fa-IR,fa;q=0.9"}
+    urls, seen = [], set()
+    for ep in (
+        f"https://player.iranseda.ir/live-player/?VALID=TRUE&ch={int(ch_num)}",
+        f"https://radio.iranseda.ir/live/?VALID=TRUE&ch={int(ch_num)}",
+    ):
+        try:
+            req = urllib.request.Request(ep, headers=headers)
+            with _urlopen_radio(req, timeout=5) as resp:
+                phtml = _read_http_text(resp)
+            for u in _extract_stream_urls_from_html(phtml, base_url=ep):
+                if u not in seen and not is_radio_url_dead(u):
+                    seen.add(u)
+                    urls.append(u)
+            if urls:
+                break
+        except Exception:
+            continue
+
+    if urls:
+        _cache_set(_IRANSEDA_STREAM_CACHE, key, list(urls), ttl=900)
+    return urls
+
+
+def _get_rb_iran_pool():
+    """کش ۱۵ دقیقه‌ای لیست ایستگاه‌های زنده ایران از Radio-Browser."""
+    now = time.time()
+    with _STATE_LOCK:
+        if _RB_IR_POOL_CACHE["exp"] > now and _RB_IR_POOL_CACHE["items"]:
+            return list(_RB_IR_POOL_CACHE["items"])
+
+    pool, seen = [], set()
+    for kwargs in ({"countrycode": "IR"}, {"language": "persian"}):
+        try:
+            for item in search_radio_browser(max_results=20, **kwargs):
+                u = item.get("url")
+                if u and u not in seen and not is_radio_url_dead(u):
+                    seen.add(u)
+                    pool.append(item)
+        except Exception:
+            continue
+
+    with _STATE_LOCK:
+        _RB_IR_POOL_CACHE["exp"] = now + 900
+        _RB_IR_POOL_CACHE["items"] = list(pool)
+    return pool
+
+
+def resolve_irib_station_urls(station, custom_stations=None):
+    """گردآوری و اولویت‌بندی تمام لینک‌های زنده قابل‌اتصال برای یک ایستگاه از لیست ۱۰۴ شبکه صداوسیما."""
+    if not isinstance(station, dict):
+        return []
+    urls, seen = [], set()
+
+    def _push(u):
+        u = str(u or "").strip()
+        if u.startswith(("http://", "https://")) and u not in seen and not is_radio_url_dead(u):
+            seen.add(u)
+            urls.append(u)
+
+    # ۱) لینک سفارشی یا IRIB_STREAM_MAP
+    _push(station.get("url"))
+
+    # ۲) جست‌وجوی داینامیک در Radio-Browser (آینه‌های زنده بدون محدودیت IP خارج از کشور)
+    rb_queries = list(station.get("rb") or ())
+    slug = (station.get("slug") or "").strip().lower()
+    title_norm = _norm_fa_radio(station.get("title") or "")
+    rb_pool = _get_rb_iran_pool()
+    rb_tokens = [t.lower() for t in rb_queries if t] + ([slug] if slug else [])
+    for item in rb_pool:
+        hay = (item.get("title", "") + " " + item.get("genre", "") + " " + item.get("url", "")).lower()
+        hay_fa = _norm_fa_radio(item.get("title", ""))
+        if any(tok in hay for tok in rb_tokens) or (title_norm and title_norm in hay_fa):
+            _push(item.get("url"))
+
+    # جست‌وجوی مستقیم با نام انگلیسی اختصاصی در Radio-Browser اگر در pool پیدا نشد
+    if not urls and rb_queries:
+        for rq in rb_queries[:2]:
+            try:
+                for item in search_radio_browser(query=rq, max_results=4):
+                    _push(item.get("url"))
+            except Exception:
+                pass
+
+    # ۳) استخراج زنده از صفحه پخش‌کننده رسمی ایران‌صدا (radio.iranseda.ir / player.iranseda.ir)
+    ch_num = int(station.get("ch") or 0)
+    if not ch_num:
+        by_norm, _ = _fetch_iranseda_directory()
+        ch_num = by_norm.get(title_norm, 0)
+        if not ch_num:
+            for al in station.get("aliases", ()):
+                ch_num = by_norm.get(_norm_fa_radio(al), 0)
+                if ch_num:
+                    break
+    if ch_num:
+        for u in _fetch_iranseda_player_streams(ch_num):
+            _push(u)
+
+    # ۴) آدرس‌های استاندارد HLS صداوسیما / ایران‌صدا به‌عنوان لایه پشتیبان
+    if slug:
+        is_nama = station.get("kind") == "nama"
+        cdn_cands = []
+        if is_nama:
+            cdn_cands.extend([
+                f"https://s0.cdn1.iranseda.ir/liveedge/radionama-{slug}/playlist.m3u8",
+                f"https://s1.cdn1.iranseda.ir/liveedge/radionama-{slug}/playlist.m3u8",
+                f"https://s0.cdn1.iranseda.ir/liveedge/nama-{slug}/playlist.m3u8",
+            ])
+        cdn_cands.extend([
+            f"https://s0.cdn1.iranseda.ir/liveedge/radio-{slug}/playlist.m3u8",
+            f"https://s1.cdn1.iranseda.ir/liveedge/radio-{slug}/playlist.m3u8",
+            f"https://live.iranseda.ir/hls/radio-{slug}/index.m3u8",
+        ])
+        for cu in cdn_cands:
+            _push(cu)
+
+    return urls
+
 
 _RADIO_GENRE_ALIASES = {
     "جوان": ("javan", "IR"),
@@ -2401,18 +3081,26 @@ def get_persian_radio_stations(max_results=10, custom_stations=None):
 
 
 def search_radio_stations(query="", max_results=8, custom_stations=None):
-    """جست‌وجوی یکپارچه رادیو (ایستگاه‌های سفارشی -> ایستگاه‌های منتخب -> Radio-Browser API)."""
+    """جست‌وجوی یکپارچه رادیو (کاتالوگ ۱۰۴ شبکه ایران‌صدا -> سفارشی -> خارجی منتخب -> Radio-Browser)."""
     q = (query or "").strip()
     if not q:
-        return get_builtin_radio_stations(custom_stations=custom_stations)[:max_results]
+        return get_irib_radio_catalog(custom_stations=custom_stations, category="all")
 
     low_q = q.lower()
-    if low_q in ("ایرانی", "فارسی", "ایران", "persian", "iran"):
-        persian_res = get_persian_radio_stations(max_results=max_results, custom_stations=custom_stations)
-        if persian_res:
-            return persian_res
-
     results, seen = [], set()
+
+    # ۰) تطبیق مستقیم با کاتالوگ ۱۰۴ شبکه رادیو و رادیو نما (صداوسیما)
+    for st in match_irib_stations(q, custom_stations=custom_stations, max_results=max_results):
+        dedup = f"irib:{st['id']}"
+        if dedup not in seen:
+            seen.add(dedup)
+            if st.get("url"):
+                seen.add(st["url"])
+            item = dict(st)
+            item["id"] = len(results) + 1
+            results.append(item)
+            if len(results) >= int(max_results):
+                return results
 
     # ۱) تطبیق با ایستگاه‌های سفارشی کاربر
     for st in (custom_stations or []):
@@ -2567,59 +3255,237 @@ def resolve_radio_stream(url, timeout=6, _depth=0):
         raise RuntimeError(f"اتصال به سرور رادیو برقرار نشد: {e}") from e
 
 
-def start_radio_ffmpeg_relay(stream_url, fifo_path, volume=100, bass=0, treble=0, bitrate=None):
-    """تابع کمکی رله FFmpeg (بدون آپشن‌های ناسازگار با نسخه‌های قدیمی FFmpeg)."""
-    if not shutil.which("ffmpeg"):
-        raise RuntimeError("برنامه ffmpeg روی سرور نصب نیست.")
+def _build_radio_ffmpeg_cmd(stream_url, out_target, volume=100, bass=0, treble=0, bitrate=None, duration_sec=None, fmt="mp3", compat=False):
+    """ساخت دستور FFmpeg پایدار برای استریم صوتی و HLS رادیو نما (-vn -sn -dn) با بافر و پروکسی اختیاری."""
     af = build_ffmpeg_filter(volume=volume, speed=1.0, bass=bass, treble=treble)
     br = str(bitrate or RADIO_BITRATE)
+    is_hls = ".m3u8" in str(stream_url or "").lower()
+    radio_proxy = _get_radio_proxy()
     cmd = [
-        "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS,
-        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-        "-i", str(stream_url),
-        "-vn", "-af", af,
-        "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "7",
-        "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
-        "-f", "mp3", str(fifo_path),
+        "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-threads", RADIO_FFMPEG_THREADS,
     ]
+    if not compat:
+        cmd += ["-user_agent", UA_DESKTOP]
+        if radio_proxy and radio_proxy.startswith(("http://", "https://")):
+            cmd += ["-http_proxy", radio_proxy]
+        cmd += [
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "4",
+            "-fflags", "+discardcorrupt",
+            "-probesize", "131072" if is_hls else "65536",
+            "-analyzeduration", "2000000" if is_hls else "1500000",
+            "-thread_queue_size", "1024",
+        ]
+        if not is_hls:
+            cmd += ["-reconnect_at_eof", "1"]
+    cmd += ["-i", str(stream_url)]
+    if duration_sec and duration_sec > 0:
+        cmd += ["-t", str(int(duration_sec))]
+    cmd += [
+        "-vn", "-sn", "-dn", "-af", af,
+        "-codec:a", "libmp3lame",
+        "-b:a", br, "-minrate", br, "-maxrate", br, "-bufsize", "256k",
+        "-compression_level", "7",
+        "-ar", "48000", "-ac", "2",
+        "-write_xing", "0", "-id3v2_version", "0",
+    ]
+    if fmt:
+        cmd += ["-f", fmt]
+    cmd.append(str(out_target))
+    return cmd
+
+
+class RadioRelayStream:
+    """رله زنده محلی با بافر حافظه‌ای (Jitter Buffer) و اتصال مجدد خودکار بدون قطع شدن ویس‌چت."""
+
+    def __init__(self, stream_url, volume=100, bass=0, treble=0, bitrate=None, prebuffer_bytes=None, max_buffer_bytes=655360):
+        if not shutil.which("ffmpeg"):
+            raise RuntimeError("برنامه ffmpeg روی سرور نصب نیست.")
+        self.stream_url = str(stream_url)
+        self.volume = volume
+        self.bass = bass
+        self.treble = treble
+        self.bitrate = str(bitrate or RADIO_BITRATE)
+        self.prebuffer_bytes = int(prebuffer_bytes or (RADIO_PREBUFFER_KB * 1024))
+        self.max_buffer_bytes = max(self.prebuffer_bytes * 3, int(max_buffer_bytes))
+
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._chunks = deque()
+        self._buffered_bytes = 0
+        self._total_produced = 0
+        self._stop_event = threading.Event()
+        self._ready_event = threading.Event()
+        self._fatal_error = None
+        self._proc = None
+        self._thread = threading.Thread(target=self._producer_loop, name="radio_relay", daemon=True)
+
+    def start(self, wait_timeout=10.0):
+        self._thread.start()
+        if not self._ready_event.wait(timeout=float(wait_timeout)):
+            err = self._fatal_error or "پاسخ صوتی از سرور رادیو در مهلت مجاز دریافت نشد."
+            self.stop()
+            raise RuntimeError(err)
+        if self._fatal_error and self._total_produced < 4096:
+            err = self._fatal_error
+            self.stop()
+            raise RuntimeError(err)
+        return True
+
+    def _terminate_proc(self):
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        proc.kill()
+            except Exception:
+                pass
+            for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if pipe:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+
+    def _producer_loop(self):
+        compat = False
+        restarts = 0
+        try:
+            while not self._stop_event.is_set():
+                cmd = _build_radio_ffmpeg_cmd(
+                    self.stream_url,
+                    "pipe:1",
+                    volume=self.volume,
+                    bass=self.bass,
+                    treble=self.treble,
+                    bitrate=self.bitrate,
+                    fmt="mp3",
+                    compat=compat,
+                )
+                try:
+                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=16384)
+                except Exception as exc:
+                    self._fatal_error = f"خطا در اجرای FFmpeg: {exc}"
+                    self._ready_event.set()
+                    break
+
+                self._proc = proc
+                got_bytes_this_run = 0
+                try:
+                    while not self._stop_event.is_set():
+                        data = proc.stdout.read(8192)
+                        if not data:
+                            break
+                        got_bytes_this_run += len(data)
+                        with self._cond:
+                            while self._buffered_bytes >= self.max_buffer_bytes and not self._stop_event.is_set():
+                                # اگر مصرف‌کننده کند باشد یا هنوز وصل نشده باشد، تا آزادشدن جا صبر می‌کنیم
+                                self._cond.wait(timeout=0.25)
+                            if self._stop_event.is_set():
+                                break
+                            self._chunks.append(data)
+                            self._buffered_bytes += len(data)
+                            self._total_produced += len(data)
+                            if not self._ready_event.is_set() and self._buffered_bytes >= self.prebuffer_bytes:
+                                self._ready_event.set()
+                            self._cond.notify_all()
+                finally:
+                    stderr_txt = ""
+                    try:
+                        if proc.stderr:
+                            stderr_txt = proc.stderr.read().decode("utf-8", errors="ignore")[:300]
+                    except Exception:
+                        pass
+                    self._terminate_proc()
+
+                if self._stop_event.is_set():
+                    break
+
+                if got_bytes_this_run == 0 and not compat and ("unrecognized option" in stderr_txt.lower() or "option not found" in stderr_txt.lower()):
+                    compat = True
+                    continue
+
+                if got_bytes_this_run > 16384:
+                    restarts = 0
+                else:
+                    restarts += 1
+
+                if restarts >= 5:
+                    self._fatal_error = stderr_txt.strip() or "اتصال به استریم رادیو مکرراً قطع شد."
+                    self._ready_event.set()
+                    break
+
+                # اگر قبل از قطع کوتاه حداقل داده داشتیم، آماده شدن را اعلام کن تا مصرف‌کننده گیر نکند
+                if self._total_produced >= 8192 and not self._ready_event.is_set():
+                    self._ready_event.set()
+
+                self._stop_event.wait(timeout=min(3.0, 0.5 * restarts + 0.3))
+        finally:
+            self._terminate_proc()
+            self._ready_event.set()
+            with self._cond:
+                self._cond.notify_all()
+
+    def iter_chunks(self):
+        """ارسال پیوسته بایت‌های صوتی از بافر حافظه‌ای به سرویس‌دهنده HTTP محلی."""
+        while True:
+            with self._cond:
+                while not self._chunks and not self._stop_event.is_set():
+                    if not self._thread.is_alive():
+                        return
+                    self._cond.wait(timeout=0.5)
+                if self._chunks:
+                    chunk = self._chunks.popleft()
+                    self._buffered_bytes -= len(chunk)
+                    self._cond.notify_all()
+                else:
+                    return
+            yield chunk
+
+    def stop(self):
+        self._stop_event.set()
+        self._terminate_proc()
+        self._ready_event.set()
+        with self._cond:
+            self._chunks.clear()
+            self._buffered_bytes = 0
+            self._cond.notify_all()
+
+
+def start_radio_ffmpeg_relay(stream_url, fifo_path, volume=100, bass=0, treble=0, bitrate=None):
+    """سازگاری عقب‌رو؛ استفاده داخلی جایگزین‌شده با RadioRelayStream."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("برنامه ffmpeg روی سرور نصب نیست.")
+    cmd = _build_radio_ffmpeg_cmd(stream_url, fifo_path, volume=volume, bass=bass, treble=treble, bitrate=bitrate, fmt="mp3")
     return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def capture_radio_buffer(stream_url, dest_mp3, seconds=None, volume=100, bass=0, treble=0, bitrate=None):
-    """ضبط سریع و اتمیک قطعه زنده از استریم رادیو با سقف زمانی قطعی و سازگار با همه نسخه‌های FFmpeg."""
+    """ضبط سریع و اتمیک قطعه زنده از استریم رادیو با سقف زمانی قطعی و بیت‌ریت بهینه."""
     if not shutil.which("ffmpeg"):
         raise RuntimeError("برنامه ffmpeg روی این هاست نصب نیست؛ پخش بافرشده رادیو نیاز به ffmpeg دارد.")
-    dur_sec = max(8, min(180, int(seconds or RADIO_START_BUFFER_SECONDS)))
-    af = build_ffmpeg_filter(volume=volume, speed=1.0, bass=bass, treble=treble)
+    dur_sec = max(10, min(180, int(seconds or RADIO_START_BUFFER_SECONDS)))
     br = str(bitrate or RADIO_BITRATE)
     hard_timeout = dur_sec + 18
 
-    def _build_with_reconnect(out_file):
-        return [
-            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS,
-            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
-            "-i", str(stream_url),
-            "-t", str(dur_sec),
-            "-vn", "-af", af,
-            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "7",
-            "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
-            str(out_file),
-        ]
-
-    def _build_compat(out_file):
-        return [
-            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS,
-            "-i", str(stream_url),
-            "-t", str(dur_sec),
-            "-vn", "-af", af,
-            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "7",
-            "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
-            str(out_file),
-        ]
-
     try:
-        return _run_ffmpeg_atomic(_build_with_reconnect, dest_mp3, timeout=hard_timeout)
+        return _run_ffmpeg_atomic(
+            lambda out_f: _build_radio_ffmpeg_cmd(stream_url, out_f, volume=volume, bass=bass, treble=treble, bitrate=br, duration_sec=dur_sec, fmt=None, compat=False),
+            dest_mp3,
+            timeout=hard_timeout,
+        )
     except RuntimeError as err:
         if "unrecognized option" in str(err).lower() or "option not found" in str(err).lower():
-            return _run_ffmpeg_atomic(_build_compat, dest_mp3, timeout=hard_timeout)
+            return _run_ffmpeg_atomic(
+                lambda out_f: _build_radio_ffmpeg_cmd(stream_url, out_f, volume=volume, bass=bass, treble=treble, bitrate=br, duration_sec=dur_sec, fmt=None, compat=True),
+                dest_mp3,
+                timeout=hard_timeout,
+            )
         raise
