@@ -25,7 +25,7 @@ DOWNLOAD_DIR = (
     or ("/tmp/yyrz_downloads" if IS_RAILWAY else "downloads")
 )
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-print(f"[AudioEngine] Loaded v2.15_clean_meta (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
+print(f"[AudioEngine] Loaded v2.17_radio_clean (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
 
 DEFAULT_AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "320k").strip() or "320k"
 # پیش‌فرض خاموش تا همه آهنگ‌ها دقیقاً مثل سورس اصلی با 48kHz / 320k و بدون هدر VBR/ID3v2 تمیز شوند
@@ -2379,9 +2379,8 @@ DEFAULT_RADIO_STATIONS = (
 )
 
 
-# ==================== کاتالوگ کامل ۱۰۴ شبکه رادیو و رادیو نما (صداوسیما / ایران‌صدا) ====================
+# ==================== کاتالوگ شبکه‌های رادیویی سازگار با آی‌پی Railway (۱۷ شبکه سراسری) ====================
 IRIB_RADIO_CATALOG = (
-    # --- شبکه‌های سراسری و تخصصی (۱ تا ۱۷) ---
     {"id": 1, "title": "رادیو جوان", "slug": "javan", "ch": 12, "kind": "radio", "default_url": "https://rjtvhls.wns.live/hls/stream.m3u8", "aliases": ("جوان", "رایو جوان", "radio javan", "rj", "rjtv", "irib javan"), "rb": ("IRIB Radio Javan", "Radio Javan")},
     {"id": 2, "title": "رادیو ایران", "slug": "iran", "ch": 11, "kind": "radio", "aliases": ("ایران", "radio iran", "irib iran"), "rb": ("IRIB Radio Iran", "Radio Iran")},
     {"id": 3, "title": "رادیو ورزش", "slug": "varzesh", "ch": 14, "kind": "radio", "aliases": ("ورزش", "radio varzesh"), "rb": ("IRIB Radio Varzesh", "Radio Varzesh")},
@@ -2399,96 +2398,6 @@ IRIB_RADIO_CATALOG = (
     {"id": 15, "title": "رادیو ترتیل", "slug": "tartil", "ch": 26, "kind": "radio", "aliases": ("ترتیل", "radio tartil"), "rb": ("IRIB Radio Tartil", "Radio Tartil")},
     {"id": 16, "title": "رادیو تلاوت", "slug": "telavat", "ch": 25, "kind": "radio", "aliases": ("تلاوت", "radio telavat"), "rb": ("IRIB Radio Telavat", "Radio Telavat")},
     {"id": 17, "title": "رادیو مقاومت", "slug": "moghavemat", "ch": 27, "kind": "radio", "aliases": ("مقاومت", "radio moghavemat"), "rb": ("IRIB Radio Moghavemat", "Moghavemat")},
-    # --- شبکه‌های استانی (۱۸ تا ۵۰) ---
-    {"id": 18, "title": "رادیو خوزستان", "slug": "khozestan", "ch": 0, "kind": "radio", "aliases": ("خوزستان", "اهواز", "khozestan", "khuzestan"), "rb": ("Khuzestan", "Khozestan", "Ahvaz")},
-    {"id": 19, "title": "رادیو مازندران", "slug": "mazandaran", "ch": 0, "kind": "radio", "aliases": ("مازندران", "ساری", "mazandaran"), "rb": ("Mazandaran", "Sari")},
-    {"id": 20, "title": "رادیو گلستان", "slug": "golestan", "ch": 0, "kind": "radio", "aliases": ("گلستان", "گرگان", "golestan"), "rb": ("Golestan", "Gorgan")},
-    {"id": 21, "title": "رادیو آذربایجان شرقی", "slug": "azarbayjansharghi", "ch": 0, "kind": "radio", "aliases": ("آذربایجان شرقی", "اذربایجان شرقی", "تبریز", "tabriz"), "rb": ("Tabriz", "East Azerbaijan", "Azarbayjan")},
-    {"id": 22, "title": "رادیو آذربایجان غربی", "slug": "azarbayjangharbi", "ch": 0, "kind": "radio", "aliases": ("آذربایجان غربی", "اذربایجان غربی", "ارومیه", "urmia"), "rb": ("Urmia", "West Azerbaijan")},
-    {"id": 23, "title": "رادیو کرمان", "slug": "kerman", "ch": 0, "kind": "radio", "aliases": ("کرمان", "kerman"), "rb": ("Kerman",)},
-    {"id": 24, "title": "رادیو گیلان", "slug": "gilan", "ch": 0, "kind": "radio", "aliases": ("گیلان", "رشت", "gilan", "guilan"), "rb": ("Gilan", "Guilan", "Rasht")},
-    {"id": 25, "title": "رادیو کیش", "slug": "kish", "ch": 0, "kind": "radio", "aliases": ("کیش", "kish"), "rb": ("Kish",)},
-    {"id": 26, "title": "رادیو البرز", "slug": "alborz", "ch": 0, "kind": "radio", "aliases": ("البرز", "کرج", "alborz"), "rb": ("Alborz", "Karaj")},
-    {"id": 27, "title": "رادیو کردستان", "slug": "kordestan", "ch": 0, "kind": "radio", "aliases": ("کردستان", "سنندج", "kordestan", "kurdistan"), "rb": ("Kordestan", "Kurdistan", "Sanandaj")},
-    {"id": 28, "title": "رادیو یزد", "slug": "yazd", "ch": 0, "kind": "radio", "aliases": ("یزد", "yazd"), "rb": ("Yazd",)},
-    {"id": 29, "title": "رادیو ایلام", "slug": "ilam", "ch": 0, "kind": "radio", "aliases": ("ایلام", "ilam"), "rb": ("Ilam",)},
-    {"id": 30, "title": "رادیو آبادان", "slug": "abadan", "ch": 0, "kind": "radio", "aliases": ("آبادان", "ابادان", "abadan"), "rb": ("Abadan",)},
-    {"id": 31, "title": "رادیو اصفهان", "slug": "esfahan", "ch": 0, "kind": "radio", "aliases": ("اصفهان", "esfahan", "isfahan"), "rb": ("Isfahan", "Esfahan")},
-    {"id": 32, "title": "رادیو اردبیل", "slug": "ardabil", "ch": 0, "kind": "radio", "aliases": ("اردبیل", "ardabil"), "rb": ("Ardabil",)},
-    {"id": 33, "title": "رادیو بوشهر", "slug": "bushehr", "ch": 0, "kind": "radio", "aliases": ("بوشهر", "bushehr"), "rb": ("Bushehr",)},
-    {"id": 34, "title": "رادیو دنا", "slug": "dena", "ch": 0, "kind": "radio", "aliases": ("دنا", "یاسوج", "کهگیلویه", "dena", "yasuj"), "rb": ("Dena", "Yasuj")},
-    {"id": 35, "title": "رادیو خراسان شمالی", "slug": "khorasanshomali", "ch": 0, "kind": "radio", "aliases": ("خراسان شمالی", "بجنورد", "bojnord"), "rb": ("North Khorasan", "Bojnord")},
-    {"id": 36, "title": "رادیو خلیج فارس", "slug": "khalijefars", "ch": 0, "kind": "radio", "aliases": ("خلیج فارس", "هرمزگان", "بندرعباس", "hormozgan"), "rb": ("Khalij Fars", "Hormozgan", "Bandar Abbas")},
-    {"id": 37, "title": "رادیو مرکزی", "slug": "markazi", "ch": 0, "kind": "radio", "aliases": ("مرکزی", "اراک", "markazi", "arak"), "rb": ("Markazi", "Arak")},
-    {"id": 38, "title": "رادیو زنجان", "slug": "zanjan", "ch": 0, "kind": "radio", "aliases": ("زنجان", "zanjan"), "rb": ("Zanjan",)},
-    {"id": 39, "title": "رادیو همدان", "slug": "hamedan", "ch": 0, "kind": "radio", "aliases": ("همدان", "hamedan", "hamadan"), "rb": ("Hamedan", "Hamadan")},
-    {"id": 40, "title": "رادیو فارس", "slug": "fars", "ch": 0, "kind": "radio", "aliases": ("فارس", "شیراز", "fars", "shiraz"), "rb": ("Fars", "Shiraz")},
-    {"id": 41, "title": "رادیو خراسان رضوی", "slug": "khorasanrazavi", "ch": 0, "kind": "radio", "aliases": ("خراسان رضوی", "مشهد", "mashhad", "razavi"), "rb": ("Khorasan Razavi", "Mashhad")},
-    {"id": 42, "title": "رادیو خراسان جنوبی", "slug": "khorasanjonobi", "ch": 0, "kind": "radio", "aliases": ("خراسان جنوبی", "بیرجند", "birjand"), "rb": ("South Khorasan", "Birjand")},
-    {"id": 43, "title": "رادیو مهاباد", "slug": "mahabad", "ch": 0, "kind": "radio", "aliases": ("مهاباد", "mahabad"), "rb": ("Mahabad",)},
-    {"id": 44, "title": "رادیو کرمانشاه", "slug": "kermanshah", "ch": 0, "kind": "radio", "aliases": ("کرمانشاه", "kermanshah"), "rb": ("Kermanshah",)},
-    {"id": 45, "title": "رادیو سیستان و بلوچستان", "slug": "sistan", "ch": 0, "kind": "radio", "aliases": ("سیستان و بلوچستان", "سیستان", "بلوچستان", "زاهدان", "sistan"), "rb": ("Sistan", "Zahedan")},
-    {"id": 46, "title": "رادیو قزوین", "slug": "qazvin", "ch": 0, "kind": "radio", "aliases": ("قزوین", "qazvin"), "rb": ("Qazvin",)},
-    {"id": 47, "title": "رادیو قم", "slug": "qom", "ch": 0, "kind": "radio", "aliases": ("قم", "qom"), "rb": ("Qom",)},
-    {"id": 48, "title": "رادیو سمنان", "slug": "semnan", "ch": 0, "kind": "radio", "aliases": ("سمنان", "semnan"), "rb": ("Semnan",)},
-    {"id": 49, "title": "رادیو لرستان", "slug": "lorestan", "ch": 0, "kind": "radio", "aliases": ("لرستان", "خرم آباد", "lorestan"), "rb": ("Lorestan",)},
-    {"id": 50, "title": "رادیو چهارمحال بختیاری", "slug": "chaharmahal", "ch": 0, "kind": "radio", "aliases": ("چهارمحال بختیاری", "چهارمحال و بختیاری", "شهرکرد", "chaharmahal"), "rb": ("Chaharmahal", "Shahrekord")},
-    # --- شبکه‌های برون‌مرزی (۵۱ تا ۵۹) ---
-    {"id": 51, "title": "رادیو دری", "slug": "dari", "ch": 0, "kind": "radio", "aliases": ("دری", "dari", "pars today dari"), "rb": ("Pars Today Dari", "Radio Dari")},
-    {"id": 52, "title": "رادیو برونمرزی", "slug": "boronmarzi1", "ch": 0, "kind": "radio", "aliases": ("برونمرزی", "برون مرزی", "برونمرزی 1", "برون‌مرزی"), "rb": ("Pars Today", "IRIB World Service")},
-    {"id": 53, "title": "رادیو برونمرزی ۲", "slug": "boronmarzi2", "ch": 0, "kind": "radio", "aliases": ("برونمرزی 2", "برون مرزی 2", "برونمرزی ۲"), "rb": ("Pars Today", "IRIB World Service")},
-    {"id": 54, "title": "رادیو برونمرزی ۳", "slug": "boronmarzi3", "ch": 0, "kind": "radio", "aliases": ("برونمرزی 3", "برون مرزی 3", "برونمرزی ۳"), "rb": ("Pars Today", "IRIB World Service")},
-    {"id": 55, "title": "رادیو برونمرزی ۴", "slug": "boronmarzi4", "ch": 0, "kind": "radio", "aliases": ("برونمرزی 4", "برون مرزی 4", "برونمرزی ۴"), "rb": ("Pars Today", "IRIB World Service")},
-    {"id": 56, "title": "رادیو برونمرزی ۵", "slug": "boronmarzi5", "ch": 0, "kind": "radio", "aliases": ("برونمرزی 5", "برون مرزی 5", "برونمرزی ۵"), "rb": ("Pars Today", "IRIB World Service")},
-    {"id": 57, "title": "رادیو برونمرزی ۶", "slug": "boronmarzi6", "ch": 0, "kind": "radio", "aliases": ("برونمرزی 6", "برون مرزی 6", "برونمرزی ۶"), "rb": ("Pars Today", "IRIB World Service")},
-    {"id": 58, "title": "رادیو برونمرزی (تبریز)", "slug": "boronmarzi-tabriz", "ch": 0, "kind": "radio", "aliases": ("برونمرزی تبریز", "برونمرزی (تبریز)"), "rb": ("Tabriz", "Pars Today Azeri")},
-    {"id": 59, "title": "رادیو برونمرزی (رضوی)", "slug": "boronmarzi-razavi", "ch": 0, "kind": "radio", "aliases": ("برونمرزی رضوی", "برونمرزی (رضوی)"), "rb": ("Mashhad", "Pars Today Dari")},
-    # --- شبکه‌های رادیو نما (۶۰ تا ۱۰۴) ---
-    {"id": 60, "title": "نمای قرآن", "slug": "quran", "ch": 17, "kind": "nama", "aliases": ("رادیو نمای قرآن", "نمای قران"), "rb": ("IRIB Radio Quran", "Radio Quran")},
-    {"id": 61, "title": "نمای ترتیل", "slug": "tartil", "ch": 26, "kind": "nama", "aliases": ("رادیو نمای ترتیل",), "rb": ("IRIB Radio Tartil", "Radio Tartil")},
-    {"id": 62, "title": "نمای گفت و گو", "slug": "goftogoo", "ch": 21, "kind": "nama", "aliases": ("نمای گفتگو", "نمای گفت‌وگو", "رادیو نمای گفتگو"), "rb": ("IRIB Radio Goftogoo", "Radio Goftogoo")},
-    {"id": 63, "title": "نمای تلاوت", "slug": "telavat", "ch": 25, "kind": "nama", "aliases": ("رادیو نمای تلاوت",), "rb": ("IRIB Radio Telavat", "Radio Telavat")},
-    {"id": 64, "title": "نمای صبا", "slug": "saba", "ch": 24, "kind": "nama", "aliases": ("رادیو نمای صبا",), "rb": ("IRIB Radio Saba", "Radio Saba")},
-    {"id": 65, "title": "نمای نمایش", "slug": "namayesh", "ch": 23, "kind": "nama", "aliases": ("رادیو نمای نمایش",), "rb": ("IRIB Radio Namayesh", "Radio Namayesh")},
-    {"id": 66, "title": "نمای آوا", "slug": "ava", "ch": 22, "kind": "nama", "aliases": ("نمای اوا", "رادیو نمای آوا"), "rb": ("IRIB Radio Ava", "Radio Ava")},
-    {"id": 67, "title": "نمای تهران", "slug": "tehran", "ch": 20, "kind": "nama", "aliases": ("رادیو نمای تهران",), "rb": ("IRIB Radio Tehran", "Radio Tehran")},
-    {"id": 68, "title": "نمای اقتصاد", "slug": "eghtesad", "ch": 18, "kind": "nama", "aliases": ("رادیو نمای اقتصاد",), "rb": ("IRIB Radio Eghtesad", "Radio Eghtesad")},
-    {"id": 69, "title": "نمای ورزش", "slug": "varzesh", "ch": 14, "kind": "nama", "aliases": ("رادیو نمای ورزش",), "rb": ("IRIB Radio Varzesh", "Radio Varzesh")},
-    {"id": 70, "title": "نمای سلامت", "slug": "salamat", "ch": 19, "kind": "nama", "aliases": ("رادیو نمای سلامت",), "rb": ("IRIB Radio Salamat", "Radio Salamat")},
-    {"id": 71, "title": "نمای فرهنگ", "slug": "farhang", "ch": 15, "kind": "nama", "aliases": ("رادیو نمای فرهنگ",), "rb": ("IRIB Radio Farhang", "Radio Farhang")},
-    {"id": 72, "title": "نمای معارف", "slug": "maaref", "ch": 16, "kind": "nama", "aliases": ("رادیو نمای معارف",), "rb": ("IRIB Radio Maaref", "Radio Maaref")},
-    {"id": 73, "title": "نمای جوان", "slug": "javan", "ch": 12, "kind": "nama", "aliases": ("رادیو نمای جوان",), "rb": ("IRIB Radio Javan", "Radio Javan")},
-    {"id": 74, "title": "نمای پیام", "slug": "payam", "ch": 13, "kind": "nama", "aliases": ("رادیو نمای پیام",), "rb": ("IRIB Radio Payam", "Radio Payam")},
-    {"id": 75, "title": "نمای ایران", "slug": "iran", "ch": 11, "kind": "nama", "aliases": ("رادیو نمای ایران",), "rb": ("IRIB Radio Iran", "Radio Iran")},
-    {"id": 76, "title": "نمای زیارت", "slug": "ziarat", "ch": 0, "kind": "nama", "aliases": ("زیارت", "رادیو زیارت", "رادیو نمای زیارت"), "rb": ("Ziarat", "IRIB Radio Ziarat")},
-    {"id": 77, "title": "نمای خراسان جنوبی", "slug": "khorasanjonobi", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای خراسان جنوبی",), "rb": ("South Khorasan", "Birjand")},
-    {"id": 78, "title": "نمای خلیج فارس", "slug": "khalijefars", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای خلیج فارس",), "rb": ("Khalij Fars", "Hormozgan")},
-    {"id": 79, "title": "نمای فارس", "slug": "fars", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای فارس",), "rb": ("Fars", "Shiraz")},
-    {"id": 80, "title": "نمای خوزستان", "slug": "khozestan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای خوزستان",), "rb": ("Khuzestan", "Ahvaz")},
-    {"id": 81, "title": "نمای اصفهان", "slug": "esfahan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای اصفهان",), "rb": ("Isfahan", "Esfahan")},
-    {"id": 82, "title": "نمای قزوین", "slug": "qazvin", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای قزوین",), "rb": ("Qazvin",)},
-    {"id": 83, "title": "نمای ایلام", "slug": "ilam", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای ایلام",), "rb": ("Ilam",)},
-    {"id": 84, "title": "نمای گلستان", "slug": "golestan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای گلستان",), "rb": ("Golestan",)},
-    {"id": 85, "title": "نمای دنا (یاسوج)", "slug": "dena", "ch": 0, "kind": "nama", "aliases": ("نمای دنا", "نمای یاسوج", "رادیو نمای دنا"), "rb": ("Dena", "Yasuj")},
-    {"id": 86, "title": "نمای خراسان رضوی", "slug": "khorasanrazavi", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای خراسان رضوی",), "rb": ("Khorasan Razavi", "Mashhad")},
-    {"id": 87, "title": "نمای البرز", "slug": "alborz", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای البرز",), "rb": ("Alborz", "Karaj")},
-    {"id": 88, "title": "نمای آبادان", "slug": "abadan", "ch": 0, "kind": "nama", "aliases": ("نمای ابادان", "رادیو نمای آبادان"), "rb": ("Abadan",)},
-    {"id": 89, "title": "نمای مازندران", "slug": "mazandaran", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای مازندران",), "rb": ("Mazandaran",)},
-    {"id": 90, "title": "نمای کرمانشاه", "slug": "kermanshah", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای کرمانشاه",), "rb": ("Kermanshah",)},
-    {"id": 91, "title": "نمای اردبیل", "slug": "ardabil", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای اردبیل",), "rb": ("Ardabil",)},
-    {"id": 92, "title": "نمای چهارمحال بختیاری", "slug": "chaharmahal", "ch": 0, "kind": "nama", "aliases": ("نمای چهارمحال و بختیاری", "رادیو نمای چهارمحال بختیاری"), "rb": ("Chaharmahal",)},
-    {"id": 93, "title": "نمای کرمان", "slug": "kerman", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای کرمان",), "rb": ("Kerman",)},
-    {"id": 94, "title": "نمای بوشهر", "slug": "bushehr", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای بوشهر",), "rb": ("Bushehr",)},
-    {"id": 95, "title": "نمای سمنان", "slug": "semnan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای سمنان",), "rb": ("Semnan",)},
-    {"id": 96, "title": "نمای خراسان شمالی", "slug": "khorasanshomali", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای خراسان شمالی",), "rb": ("North Khorasan",)},
-    {"id": 97, "title": "نمای زنجان", "slug": "zanjan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای زنجان",), "rb": ("Zanjan",)},
-    {"id": 98, "title": "نمای سیستان و بلوچستان", "slug": "sistan", "ch": 0, "kind": "nama", "aliases": ("نمای سیستان", "رادیو نمای سیستان و بلوچستان"), "rb": ("Sistan", "Zahedan")},
-    {"id": 99, "title": "نمای قم", "slug": "qom", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای قم",), "rb": ("Qom",)},
-    {"id": 100, "title": "نمای گیلان", "slug": "gilan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای گیلان",), "rb": ("Gilan", "Rasht")},
-    {"id": 101, "title": "نمای لرستان", "slug": "lorestan", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای لرستان",), "rb": ("Lorestan",)},
-    {"id": 102, "title": "نمای یزد", "slug": "yazd", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای یزد",), "rb": ("Yazd",)},
-    {"id": 103, "title": "نمای مرکزی", "slug": "markazi", "ch": 0, "kind": "nama", "aliases": ("رادیو نمای مرکزی",), "rb": ("Markazi", "Arak")},
-    {"id": 104, "title": "رادیو نمای مقاومت (استودیو)", "slug": "moghavemat", "ch": 27, "kind": "nama", "aliases": ("نمای مقاومت", "مقاومت استودیو", "رادیو نمای مقاومت"), "rb": ("IRIB Radio Moghavemat", "Moghavemat")},
 )
 
 _IRANSEDA_DIR_CACHE = {"exp": 0.0, "by_norm": {}, "by_ch": {}}
