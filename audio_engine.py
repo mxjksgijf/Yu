@@ -25,7 +25,7 @@ DOWNLOAD_DIR = (
     or ("/tmp/yyrz_downloads" if IS_RAILWAY else "downloads")
 )
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-print(f"[AudioEngine] Loaded v2.12_studio_railway (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
+print(f"[AudioEngine] Loaded v2.15_clean_meta (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
 
 DEFAULT_AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "320k").strip() or "320k"
 # پیش‌فرض خاموش تا همه آهنگ‌ها دقیقاً مثل سورس اصلی با 48kHz / 320k و بدون هدر VBR/ID3v2 تمیز شوند
@@ -199,10 +199,11 @@ def _mask_secret_url(url):
 
 
 def _sanitize_http_url(url):
-    """کدگذاری امن فاصله‌ها و کاراکترهای فارسی بدون خراب کردن پارامترهای ازقبل‌کدگذاری‌شده (%26, %3D, %20)."""
+    """کدگذاری امن فاصله‌ها و کاراکترهای فارسی و یکسان‌سازی پروتکل (Https -> https)."""
     raw = str(url or "").strip()
     if not raw:
         return ""
+    raw = re.sub(r"^https?://", lambda m: m.group(0).lower(), raw, flags=re.I)
     # اگر لینک از قبل تماماً ASCII و بدون فاصله/کاراکتر کنترلی است، دست‌نخورده برمی‌گردانیم
     try:
         raw.encode("ascii")
@@ -2381,7 +2382,7 @@ DEFAULT_RADIO_STATIONS = (
 # ==================== کاتالوگ کامل ۱۰۴ شبکه رادیو و رادیو نما (صداوسیما / ایران‌صدا) ====================
 IRIB_RADIO_CATALOG = (
     # --- شبکه‌های سراسری و تخصصی (۱ تا ۱۷) ---
-    {"id": 1, "title": "رادیو جوان", "slug": "javan", "ch": 12, "kind": "radio", "aliases": ("جوان", "radio javan", "irib javan"), "rb": ("IRIB Radio Javan", "Radio Javan")},
+    {"id": 1, "title": "رادیو جوان", "slug": "javan", "ch": 12, "kind": "radio", "default_url": "https://rjtvhls.wns.live/hls/stream.m3u8", "aliases": ("جوان", "رایو جوان", "radio javan", "rj", "rjtv", "irib javan"), "rb": ("IRIB Radio Javan", "Radio Javan")},
     {"id": 2, "title": "رادیو ایران", "slug": "iran", "ch": 11, "kind": "radio", "aliases": ("ایران", "radio iran", "irib iran"), "rb": ("IRIB Radio Iran", "Radio Iran")},
     {"id": 3, "title": "رادیو ورزش", "slug": "varzesh", "ch": 14, "kind": "radio", "aliases": ("ورزش", "radio varzesh"), "rb": ("IRIB Radio Varzesh", "Radio Varzesh")},
     {"id": 4, "title": "رادیو سلامت", "slug": "salamat", "ch": 19, "kind": "radio", "aliases": ("سلامت", "radio salamat"), "rb": ("IRIB Radio Salamat", "Radio Salamat")},
@@ -2508,12 +2509,37 @@ def _get_radio_proxy():
     return (os.getenv("RADIO_PROXY") or os.getenv("IRAN_PROXY") or "").strip()
 
 
+def _is_irib_host(url):
+    low = str(url or "").lower()
+    return any(h in low for h in ("iranseda.ir", "irib.ir", "telewebion.com", "sepehr.ir", "sedasima"))
+
+
+def _build_radio_headers(url, extra=None):
+    headers = {
+        "User-Agent": UA_DESKTOP,
+        "Accept": "*/*",
+        "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
+        "Connection": "close",
+    }
+    if _is_irib_host(url):
+        headers["Referer"] = "https://radio.iranseda.ir/"
+        headers["Origin"] = "https://radio.iranseda.ir"
+    if extra:
+        headers.update(extra)
+    return headers
+
+
 def _urlopen_radio(req_or_url, timeout=6):
+    """باز کردن لینک رادیو با پشتیبانی خودکار از SSL سایت‌های ایرانی و پروکسی اختیاری."""
     proxy = _get_radio_proxy()
-    if proxy and proxy.startswith(("http://", "https://")):
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-        return opener.open(req_or_url, timeout=timeout)
-    return urllib.request.urlopen(req_or_url, timeout=timeout)
+    try:
+        return _open_url_smart(req_or_url, timeout=timeout, ctx=None, proxy_url=proxy)
+    except (urllib.error.URLError, ssl.SSLError, OSError) as e:
+        err_low = str(e).lower()
+        if any(k in err_low for k in ("certificate_verify_failed", "ssl", "cert", "tls")):
+            ctx = ssl._create_unverified_context()
+            return _open_url_smart(req_or_url, timeout=timeout, ctx=ctx, proxy_url=proxy)
+        raise
 
 
 def _load_env_irib_stream_map():
@@ -2538,7 +2564,7 @@ def get_irib_radio_catalog(custom_stations=None, category="all"):
         if not isinstance(st, dict):
             continue
         name = (st.get("name") or st.get("title") or "").strip()
-        url = (st.get("url") or "").strip()
+        url = _sanitize_http_url(st.get("url") or "")
         if not name or not url:
             continue
         norm_n = _norm_fa_radio(name)
@@ -2571,6 +2597,8 @@ def get_irib_radio_catalog(custom_stations=None, category="all"):
                 if na in env_map:
                     direct_url = env_map[na]
                     break
+        if not direct_url:
+            direct_url = (item.get("default_url") or "").strip()
 
         results.append({
             "id": item["id"],
@@ -2762,17 +2790,77 @@ def _fetch_iranseda_player_streams(ch_num):
     return urls
 
 
+_PUBLIC_IR_M3U_CACHE = {"exp": 0.0, "items": []}
+_PUBLIC_IR_M3U_SOURCES = (
+    "https://iptv-org.github.io/iptv/countries/ir.m3u",
+    "https://iptv-org.github.io/iptv/categories/radio.m3u",
+)
+
+
+def _parse_m3u_entries(text):
+    """استخراج زوج‌های (عنوان، لینک) از فایل‌های عمومی M3U."""
+    entries = []
+    cur_title = ""
+    for raw_ln in str(text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("#EXTINF:"):
+            cur_title = ln.rsplit(",", 1)[-1].strip() if "," in ln else ""
+            m_tvg = re.search(r'tvg-name="([^"]+)"', ln, re.I)
+            if m_tvg and not cur_title:
+                cur_title = m_tvg.group(1).strip()
+        elif not ln.startswith("#") and ln.startswith(("http://", "https://")):
+            entries.append({"title": cur_title, "url": ln})
+            cur_title = ""
+    return entries
+
+
+def _get_public_iran_m3u_pool():
+    """کش ۶۰ دقیقه‌ای آینه‌های عمومی بدون تحریم از مخازن M3U روی GitHub Pages (قابل‌دسترس بدون پروکسی)."""
+    now = time.time()
+    with _STATE_LOCK:
+        if _PUBLIC_IR_M3U_CACHE["exp"] > now and _PUBLIC_IR_M3U_CACHE["items"]:
+            return list(_PUBLIC_IR_M3U_CACHE["items"])
+
+    pool, seen = [], set()
+    headers = {"User-Agent": UA_DESKTOP, "Accept-Encoding": "gzip"}
+    for src_u in _PUBLIC_IR_M3U_SOURCES:
+        try:
+            req = urllib.request.Request(src_u, headers=headers)
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                txt = _read_http_text(resp)
+            for item in _parse_m3u_entries(txt):
+                u = item.get("url") or ""
+                if not u or u in seen or is_radio_url_dead(u):
+                    continue
+                # در لیست سراسری radio.m3u فقط ایستگاه‌های مرتبط با ایران/فارسی را نگه می‌داریم
+                if "categories/radio.m3u" in src_u:
+                    hay = (item.get("title", "") + " " + u).lower()
+                    if not any(k in hay for k in ("irib", "iran", "persian", "farsi", "tehran", "javan", "varzesh", "quran", "رادیو", "ایران")):
+                        continue
+                seen.add(u)
+                pool.append(item)
+        except Exception:
+            continue
+
+    with _STATE_LOCK:
+        _PUBLIC_IR_M3U_CACHE["exp"] = now + 3600
+        _PUBLIC_IR_M3U_CACHE["items"] = list(pool)
+    return pool
+
+
 def _get_rb_iran_pool():
-    """کش ۱۵ دقیقه‌ای لیست ایستگاه‌های زنده ایران از Radio-Browser."""
+    """کش ۱۵ دقیقه‌ای لیست کامل ایستگاه‌های زنده ایران و فارسی از Radio-Browser (بدون نیاز به پروکسی)."""
     now = time.time()
     with _STATE_LOCK:
         if _RB_IR_POOL_CACHE["exp"] > now and _RB_IR_POOL_CACHE["items"]:
             return list(_RB_IR_POOL_CACHE["items"])
 
     pool, seen = [], set()
-    for kwargs in ({"countrycode": "IR"}, {"language": "persian"}):
+    for kwargs in ({"countrycode": "IR"}, {"language": "persian"}, {"query": "IRIB"}):
         try:
-            for item in search_radio_browser(max_results=20, **kwargs):
+            for item in search_radio_browser(max_results=80, **kwargs):
                 u = item.get("url")
                 if u and u not in seen and not is_radio_url_dead(u):
                     seen.add(u)
@@ -2793,7 +2881,7 @@ def resolve_irib_station_urls(station, custom_stations=None):
     urls, seen = [], set()
 
     def _push(u):
-        u = str(u or "").strip()
+        u = _sanitize_http_url(u)
         if u.startswith(("http://", "https://")) and u not in seen and not is_radio_url_dead(u):
             seen.add(u)
             urls.append(u)
@@ -2801,28 +2889,59 @@ def resolve_irib_station_urls(station, custom_stations=None):
     # ۱) لینک سفارشی یا IRIB_STREAM_MAP
     _push(station.get("url"))
 
-    # ۲) جست‌وجوی داینامیک در Radio-Browser (آینه‌های زنده بدون محدودیت IP خارج از کشور)
+    # ۲) جست‌وجوی داینامیک در Radio-Browser (آینه‌های جهانی بدون محدودیت IP خارج از کشور)
     rb_queries = list(station.get("rb") or ())
     slug = (station.get("slug") or "").strip().lower()
     title_norm = _norm_fa_radio(station.get("title") or "")
+    title_core = re.sub(r"^(?:رادیو\s+نمای|رادیو|نمای)\s+", "", title_norm).strip()
     rb_pool = _get_rb_iran_pool()
-    rb_tokens = [t.lower() for t in rb_queries if t] + ([slug] if slug else [])
+    rb_tokens = [t.lower() for t in rb_queries if t] + ([f"radio {slug}", f"radio-{slug}", f"/{slug}"] if slug else [])
+
+    # اولویت اول: آینه‌های غیر iranseda (معمولاً بدون محدودیت IP روی Railway)
+    global_mirrors, ir_mirrors = [], []
     for item in rb_pool:
         hay = (item.get("title", "") + " " + item.get("genre", "") + " " + item.get("url", "")).lower()
         hay_fa = _norm_fa_radio(item.get("title", ""))
-        if any(tok in hay for tok in rb_tokens) or (title_norm and title_norm in hay_fa):
+        matched = (
+            any(tok in hay for tok in rb_tokens)
+            or (title_norm and title_norm in hay_fa)
+            or (title_core and len(title_core) >= 3 and title_core in hay_fa)
+        )
+        if matched:
+            u = item.get("url") or ""
+            if _is_irib_host(u):
+                ir_mirrors.append(u)
+            else:
+                global_mirrors.append(u)
+
+    for u in global_mirrors:
+        _push(u)
+
+    # ۳) تطبیق با آینه‌های عمومی M3U روی GitHub Pages (بدون نیاز به پروکسی)
+    m3u_pool = _get_public_iran_m3u_pool()
+    for item in m3u_pool:
+        hay = (item.get("title", "") + " " + item.get("url", "")).lower()
+        hay_fa = _norm_fa_radio(item.get("title", ""))
+        if (
+            any(tok in hay for tok in rb_tokens)
+            or (title_norm and title_norm in hay_fa)
+            or (title_core and len(title_core) >= 3 and title_core in hay_fa)
+        ):
             _push(item.get("url"))
 
-    # جست‌وجوی مستقیم با نام انگلیسی اختصاصی در Radio-Browser اگر در pool پیدا نشد
-    if not urls and rb_queries:
+    for u in ir_mirrors:
+        _push(u)
+
+    # جست‌وجوی مستقیم با نام انگلیسی اختصاصی در Radio-Browser اگر هنوز لینک کافی نداریم
+    if len(urls) < 2 and rb_queries:
         for rq in rb_queries[:2]:
             try:
-                for item in search_radio_browser(query=rq, max_results=4):
+                for item in search_radio_browser(query=rq, max_results=5):
                     _push(item.get("url"))
             except Exception:
                 pass
 
-    # ۳) استخراج زنده از صفحه پخش‌کننده رسمی ایران‌صدا (radio.iranseda.ir / player.iranseda.ir)
+    # ۴) استخراج زنده از صفحه پخش‌کننده رسمی ایران‌صدا (با SSL خودکار و Referer رسمی)
     ch_num = int(station.get("ch") or 0)
     if not ch_num:
         by_norm, _ = _fetch_iranseda_directory()
@@ -2836,7 +2955,7 @@ def resolve_irib_station_urls(station, custom_stations=None):
         for u in _fetch_iranseda_player_streams(ch_num):
             _push(u)
 
-    # ۴) آدرس‌های استاندارد HLS صداوسیما / ایران‌صدا به‌عنوان لایه پشتیبان
+    # ۵) آدرس‌های استاندارد HLS صداوسیما / ایران‌صدا (همراه با CDNهای جایگزین)
     if slug:
         is_nama = station.get("kind") == "nama"
         cdn_cands = []
@@ -2844,17 +2963,39 @@ def resolve_irib_station_urls(station, custom_stations=None):
             cdn_cands.extend([
                 f"https://s0.cdn1.iranseda.ir/liveedge/radionama-{slug}/playlist.m3u8",
                 f"https://s1.cdn1.iranseda.ir/liveedge/radionama-{slug}/playlist.m3u8",
+                f"https://s0.cdn2.iranseda.ir/liveedge/radionama-{slug}/playlist.m3u8",
                 f"https://s0.cdn1.iranseda.ir/liveedge/nama-{slug}/playlist.m3u8",
             ])
         cdn_cands.extend([
             f"https://s0.cdn1.iranseda.ir/liveedge/radio-{slug}/playlist.m3u8",
             f"https://s1.cdn1.iranseda.ir/liveedge/radio-{slug}/playlist.m3u8",
+            f"https://s0.cdn2.iranseda.ir/liveedge/radio-{slug}/playlist.m3u8",
             f"https://live.iranseda.ir/hls/radio-{slug}/index.m3u8",
         ])
         for cu in cdn_cands:
             _push(cu)
 
     return urls
+
+
+def test_irib_station_connectivity(station, custom_stations=None):
+    """تست مستقیم اتصال بدون پروکسی به تمام لینک‌های کاندیدای یک ایستگاه برای عیب‌یابی فوری."""
+    urls = resolve_irib_station_urls(station, custom_stations=custom_stations)
+    report = []
+    working_url = ""
+    for u in urls[:8]:
+        t0 = time.monotonic()
+        host = urllib.parse.urlparse(u).netloc
+        try:
+            res = resolve_radio_stream(u, timeout=5)
+            ms = int((time.monotonic() - t0) * 1000)
+            working_url = res.get("url") or u
+            report.append(f"✅ {host} ({ms}ms)")
+            break
+        except Exception as e:
+            ms = int((time.monotonic() - t0) * 1000)
+            report.append(f"✕ {host} ({ms}ms): {str(e)[:80]}")
+    return {"working_url": working_url, "total_candidates": len(urls), "details": report}
 
 
 _RADIO_GENRE_ALIASES = {
@@ -2919,7 +3060,7 @@ def get_builtin_radio_stations(custom_stations=None):
     for st in (custom_stations or []):
         if not isinstance(st, dict):
             continue
-        url = (st.get("url") or "").strip()
+        url = _sanitize_http_url(st.get("url") or "")
         name = (st.get("name") or st.get("title") or "").strip()
         if not url or not name or url in seen:
             continue
@@ -2984,7 +3125,7 @@ def search_radio_browser(query="", max_results=8, language=None, countrycode=Non
         "hidebroken": "true",
         "order": "clickcount",
         "reverse": "true",
-        "limit": str(max(1, min(30, int(max_results) * 3))),
+        "limit": str(max(1, min(120, int(max_results) * 2))),
     }
     if query:
         params["name"] = str(query).strip()
@@ -3045,7 +3186,7 @@ def get_persian_radio_stations(max_results=10, custom_stations=None):
     for st in (custom_stations or []):
         if not isinstance(st, dict):
             continue
-        url = (st.get("url") or "").strip()
+        url = _sanitize_http_url(st.get("url") or "")
         name = (st.get("name") or "").strip()
         if url and name and url not in seen and not is_radio_url_dead(url):
             seen.add(url)
@@ -3107,7 +3248,7 @@ def search_radio_stations(query="", max_results=8, custom_stations=None):
         if not isinstance(st, dict):
             continue
         name = (st.get("name") or "").strip()
-        url = (st.get("url") or "").strip()
+        url = _sanitize_http_url(st.get("url") or "")
         if not name or not url or url in seen or is_radio_url_dead(url):
             continue
         if low_q in name.lower():
@@ -3201,21 +3342,16 @@ def _parse_radio_playlist_text(text, base_url=""):
 
 def resolve_radio_stream(url, timeout=6, _depth=0):
     """اعتبارسنجی سریع و استخراج لینک نهایی استریم رادیو با تشخیص دقیق خطای DNS و ثبت ایستگاه قطع‌شده."""
-    target = (url or "").strip()
+    target = _sanitize_http_url(url)
     if not target.startswith(("http://", "https://")):
         raise RuntimeError("لینک استریم رادیو معتبر نیست (باید با http یا https شروع شود).")
     if _depth > 2:
         return {"url": target, "content_type": "", "icy_name": ""}
 
-    headers = {
-        "User-Agent": UA_DESKTOP,
-        "Icy-MetaData": "0",
-        "Accept": "*/*",
-        "Connection": "close",
-    }
-    req = urllib.request.Request(target, headers=headers)
+    headers = _build_radio_headers(target, extra={"Icy-MetaData": "0"})
+    req = urllib.request.Request(_sanitize_http_url(target), headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen_radio(req, timeout=timeout) as resp:
             final_url = resp.geturl() or target
             ctype = (resp.headers.get("Content-Type") or "").lower()
             icy_name = (resp.headers.get("icy-name") or resp.headers.get("Icy-Name") or "").strip()
@@ -3267,6 +3403,10 @@ def _build_radio_ffmpeg_cmd(stream_url, out_target, volume=100, bass=0, treble=0
     ]
     if not compat:
         cmd += ["-user_agent", UA_DESKTOP]
+        if _is_irib_host(stream_url):
+            cmd += ["-headers", "Referer: https://radio.iranseda.ir/\r\nOrigin: https://radio.iranseda.ir\r\n"]
+        if str(stream_url or "").lower().startswith("https://"):
+            cmd += ["-tls_verify", "0"]
         if radio_proxy and radio_proxy.startswith(("http://", "https://")):
             cmd += ["-http_proxy", radio_proxy]
         cmd += [
