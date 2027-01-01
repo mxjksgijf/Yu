@@ -23,7 +23,7 @@ DOWNLOAD_DIR = (
     or ("/tmp/yyrz_downloads" if IS_RAILWAY else "downloads")
 )
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-print(f"[AudioEngine] Loaded v2.6_railway (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
+print(f"[AudioEngine] Loaded v2.7_railway_radio (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
 
 DEFAULT_AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "320k").strip() or "320k"
 FFMPEG_THREADS = str(max(1, min(8, int(os.getenv("FFMPEG_THREADS", "2") or 2))))
@@ -57,6 +57,7 @@ _YT_SEARCH_CACHE = {}
 _GOOGLE_SEARCH_CACHE = {}
 _YT_TITLE_CACHE = {}
 _RADIO_SEARCH_CACHE = {}
+_RADIO_DEAD_URL_COOLDOWN = {}
 _PARSSOURCE_SEARCH_CACHE = {}
 _YTDLP_STRATEGY_COOLDOWN = {}
 _YT_LAYER_COOLDOWN = {}
@@ -2084,21 +2085,16 @@ RADIO_BROWSER_MIRRORS = tuple(
         ([_RADIO_CUSTOM_MIRROR] if _RADIO_CUSTOM_MIRROR else [])
         + [
             "https://de1.api.radio-browser.info",
+            "https://de2.api.radio-browser.info",
             "https://nl1.api.radio-browser.info",
+            "https://fi1.api.radio-browser.info",
             "https://at1.api.radio-browser.info",
+            "https://all.api.radio-browser.info",
         ]
     )
 )
 
 DEFAULT_RADIO_STATIONS = (
-    {
-        "title": "Radio Javan • رادیو جوان",
-        "url": "https://rj1.rjstream.com",
-        "genre": "Persian Pop / Hit",
-        "country": "Iran / International",
-        "bitrate": 128,
-        "keywords": ("javan", "radio javan", "rj", "جوان", "رادیو جوان", "ایرانی", "فارسی", "پاپ"),
-    },
     {
         "title": "Radio Paradise • Main Mix",
         "url": "https://stream.radioparadise.com/mp3-192",
@@ -2182,8 +2178,8 @@ DEFAULT_RADIO_STATIONS = (
 )
 
 _RADIO_GENRE_ALIASES = {
-    "جوان": ("radio javan", None),
-    "رادیو جوان": ("radio javan", None),
+    "جوان": ("javan", "IR"),
+    "رادیو جوان": ("javan", "IR"),
     "ایرانی": ("persian", "IR"),
     "فارسی": ("persian", "IR"),
     "ایران": ("persian", "IR"),
@@ -2211,6 +2207,29 @@ _RADIO_GENRE_ALIASES = {
     "ترکی": ("turkish", "TR"),
     "عربی": ("arabic", None),
 }
+
+
+def mark_radio_url_dead(url, cooldown_sec=900):
+    """ثبت موقت ایستگاه‌های دارای خطای DNS یا قطعی برای جلوگیری از تکرار خطا."""
+    u = str(url or "").strip()
+    if not u:
+        return
+    with _STATE_LOCK:
+        _RADIO_DEAD_URL_COOLDOWN[u] = time.time() + max(60, int(cooldown_sec))
+
+
+def is_radio_url_dead(url):
+    u = str(url or "").strip()
+    if not u:
+        return False
+    now = time.time()
+    with _STATE_LOCK:
+        exp = _RADIO_DEAD_URL_COOLDOWN.get(u, 0.0)
+        if exp > now:
+            return True
+        if exp:
+            _RADIO_DEAD_URL_COOLDOWN.pop(u, None)
+    return False
 
 
 def get_builtin_radio_stations(custom_stations=None):
@@ -2280,12 +2299,12 @@ def _format_rb_station(item, next_id):
 
 
 def search_radio_browser(query="", max_results=8, language=None, countrycode=None, tag=None):
-    """جست‌وجوی زنده و سریع در دیتابیس جهانی Radio-Browser با Failover و کش ۱۰ دقیقه‌ای."""
+    """جست‌وجوی زنده و سریع در دیتابیس جهانی Radio-Browser با Failover و حذف ایستگاه‌های قطع‌شده."""
     params = {
         "hidebroken": "true",
         "order": "clickcount",
         "reverse": "true",
-        "limit": str(max(1, min(20, int(max_results) * 2))),
+        "limit": str(max(1, min(30, int(max_results) * 3))),
     }
     if query:
         params["name"] = str(query).strip()
@@ -2299,10 +2318,14 @@ def search_radio_browser(query="", max_results=8, language=None, countrycode=Non
     cache_key = tuple(sorted(params.items())) + (("max", int(max_results)),)
     cached = _cache_get(_RADIO_SEARCH_CACHE, cache_key)
     if cached is not None:
-        return [dict(x) for x in cached]
+        alive = [dict(x) for x in cached if not is_radio_url_dead(x.get("url"))]
+        for idx_i, it in enumerate(alive, 1):
+            it["id"] = idx_i
+        if alive:
+            return alive
 
     qs = urllib.parse.urlencode(params)
-    headers = {"User-Agent": "YyrzMusicBot/2.5 (+https://github.com)"}
+    headers = {"User-Agent": "YyrzMusicBot/2.7 (+https://github.com)"}
     raw_items = None
     for mirror in RADIO_BROWSER_MIRRORS:
         try:
@@ -2323,7 +2346,7 @@ def search_radio_browser(query="", max_results=8, language=None, countrycode=Non
         if item.get("lastcheckok") == 0:
             continue
         formatted = _format_rb_station(item, len(results) + 1)
-        if not formatted or formatted["url"] in seen:
+        if not formatted or formatted["url"] in seen or is_radio_url_dead(formatted["url"]):
             continue
         seen.add(formatted["url"])
         results.append(formatted)
@@ -2336,7 +2359,7 @@ def search_radio_browser(query="", max_results=8, language=None, countrycode=Non
 
 
 def get_persian_radio_stations(max_results=10, custom_stations=None):
-    """دریافت ایستگاه‌های زنده فارسی و ایرانی (سفارشی + رادیو جوان + Radio-Browser)."""
+    """دریافت ایستگاه‌های زنده فارسی و ایرانی (سفارشی + Radio-Browser)."""
     results, seen = [], set()
 
     for st in (custom_stations or []):
@@ -2344,7 +2367,7 @@ def get_persian_radio_stations(max_results=10, custom_stations=None):
             continue
         url = (st.get("url") or "").strip()
         name = (st.get("name") or "").strip()
-        if url and name and url not in seen:
+        if url and name and url not in seen and not is_radio_url_dead(url):
             seen.add(url)
             results.append({
                 "id": len(results) + 1,
@@ -2356,22 +2379,6 @@ def get_persian_radio_stations(max_results=10, custom_stations=None):
                 "genre": "سفارشی ⭐",
                 "country": "Iran",
                 "bitrate": 0,
-            })
-
-    # اضافه کردن ایستگاه‌های فارسی منتخب داخلی
-    for st in DEFAULT_RADIO_STATIONS:
-        if any(k in st.get("keywords", ()) for k in ("ایرانی", "فارسی")) and st["url"] not in seen:
-            seen.add(st["url"])
-            results.append({
-                "id": len(results) + 1,
-                "title": st["title"],
-                "url": st["url"],
-                "duration": 0,
-                "source": "Radio",
-                "is_radio": True,
-                "genre": st.get("genre") or "Persian",
-                "country": st.get("country") or "Iran",
-                "bitrate": int(st.get("bitrate") or 0),
             })
 
     for kwargs in ({"language": "persian"}, {"countrycode": "IR"}, {"tag": "persian"}):
@@ -2413,7 +2420,7 @@ def search_radio_stations(query="", max_results=8, custom_stations=None):
             continue
         name = (st.get("name") or "").strip()
         url = (st.get("url") or "").strip()
-        if not name or not url or url in seen:
+        if not name or not url or url in seen or is_radio_url_dead(url):
             continue
         if low_q in name.lower():
             seen.add(url)
@@ -2432,7 +2439,7 @@ def search_radio_stations(query="", max_results=8, custom_stations=None):
     # ۲) تطبیق با ایستگاه‌های منتخب داخلی
     for st in DEFAULT_RADIO_STATIONS:
         haystack = " ".join([st["title"], st.get("genre", ""), " ".join(st.get("keywords", ()))]).lower()
-        if low_q in haystack and st["url"] not in seen:
+        if low_q in haystack and st["url"] not in seen and not is_radio_url_dead(st["url"]):
             seen.add(st["url"])
             results.append({
                 "id": len(results) + 1,
@@ -2446,7 +2453,7 @@ def search_radio_stations(query="", max_results=8, custom_stations=None):
                 "bitrate": int(st.get("bitrate") or 0),
             })
 
-    # ۳) جست‌وجوی زنده در Radio-Browser با ترجمه هوشمند ژانرها و نام‌های فارسی
+    # ۳) جست‌وجوی زنده در Radio-Browser با ترجمه هوشمند ژانرها و ایستگاه‌های فارسی
     if len(results) < int(max_results):
         alias = _RADIO_GENRE_ALIASES.get(low_q)
         rb_calls = []
@@ -2456,8 +2463,10 @@ def search_radio_stations(query="", max_results=8, custom_stations=None):
                 rb_calls.append({"language": tag_or_lang})
                 if cc:
                     rb_calls.append({"countrycode": cc})
-            elif " " in tag_or_lang or tag_or_lang == "javan":
-                rb_calls.append({"query": tag_or_lang})
+            elif tag_or_lang == "javan":
+                rb_calls.append({"query": "javan"})
+                rb_calls.append({"query": "radio javan"})
+                rb_calls.append({"language": "persian"})
             else:
                 rb_calls.append({"tag": tag_or_lang})
                 rb_calls.append({"query": tag_or_lang})
@@ -2503,7 +2512,7 @@ def _parse_radio_playlist_text(text, base_url=""):
 
 
 def resolve_radio_stream(url, timeout=6, _depth=0):
-    """اعتبارسنجی سریع و استخراج لینک نهایی استریم رادیو (ریدایرکت، .pls، .m3u و متادیتای ICY)."""
+    """اعتبارسنجی سریع و استخراج لینک نهایی استریم رادیو با تشخیص دقیق خطای DNS و ثبت ایستگاه قطع‌شده."""
     target = (url or "").strip()
     if not target.startswith(("http://", "https://")):
         raise RuntimeError("لینک استریم رادیو معتبر نیست (باید با http یا https شروع شود).")
@@ -2528,7 +2537,6 @@ def resolve_radio_stream(url, timeout=6, _depth=0):
                 final_url.lower().split("?")[0].endswith((".pls", ".m3u", ".xspf"))
                 or any(k in ctype for k in ("audio/x-scpls", "audio/x-mpegurl", "application/pls"))
             )
-            # فقط به اندازه نیاز می‌خوانیم تا روی استریم‌های زنده معطل نشود
             read_size = 4096 if (is_playlist_hint or is_hls) else 512
             sample = resp.read(read_size)
 
@@ -2538,15 +2546,24 @@ def resolve_radio_stream(url, timeout=6, _depth=0):
                 extracted = _parse_radio_playlist_text(sample.decode("utf-8", errors="ignore"), base_url=final_url)
                 if extracted and extracted != final_url:
                     return resolve_radio_stream(extracted, timeout=timeout, _depth=_depth + 1)
+                mark_radio_url_dead(target)
                 raise RuntimeError("لینک استریم معتبر داخل فایل پلی‌لیست رادیو یافت نشد.")
 
             if "text/html" in ctype or _looks_like_html(sample):
+                mark_radio_url_dead(target)
                 raise RuntimeError("این آدرس صفحه وب (HTML) است و استریم زنده صوتی نیست.")
 
             return {"url": final_url, "content_type": ctype, "icy_name": icy_name}
     except urllib.error.HTTPError as e:
+        if e.code in (404, 410, 403, 502, 503):
+            mark_radio_url_dead(target)
         raise RuntimeError(f"ایستگاه رادیو پاسخ نداد (HTTP {e.code}).") from e
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+        mark_radio_url_dead(target)
+        err_low = str(e).lower()
+        if "name or service not known" in err_low or "nodename nor servname" in err_low or "getaddrinfo failed" in err_low:
+            host = urllib.parse.urlparse(target).netloc
+            raise RuntimeError(f"دامنه ایستگاه رادیویی ({host}) دیگر فعال نیست یا در DNS یافت نشد.") from e
         raise RuntimeError(f"اتصال به سرور رادیو برقرار نشد: {e}") from e
 
 
