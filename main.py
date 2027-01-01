@@ -5,6 +5,8 @@ import gc
 import hashlib
 import json
 import shutil
+import subprocess
+import tempfile
 import signal
 import logging
 import os
@@ -42,6 +44,7 @@ from audio_engine import (
     get_irib_station_by_id,
     match_irib_stations,
     resolve_irib_station_urls,
+    test_irib_station_connectivity,
     get_builtin_radio_stations,
     get_persian_radio_stations,
     search_radio_stations,
@@ -60,12 +63,12 @@ from audio_engine import (
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("rubpy").setLevel(logging.WARNING)
 logging.getLogger("rubpy.client").setLevel(logging.WARNING)
-print("[Main] Loaded main.py v2.12_studio_railway", flush=True)
+print("[Main] Loaded main.py v2.15_clean_meta", flush=True)
 
 # الگوهای پیش‌کامپایل‌شده برای پردازش سریع دستورات
 RE_YT_URL = re.compile(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/[^\s]+", re.I)
 RE_SP_URL = re.compile(r"https?://(?:open\.spotify\.com|spotify\.link)/[^\s]+", re.I)
-RE_FIRST_URL = re.compile(r"https?://[^\s]+")
+RE_FIRST_URL = re.compile(r"https?://[^\s]+", re.I)
 RE_SEARCH_GOOGLE = re.compile(r"^(?:سرچ\s+گوگل|گوگل\s+سرچ|جستجو\s+گوگل|جست‌وجو\s+گوگل)\s+", re.I)
 RE_PLAY_GOOGLE = re.compile(r"^(?:پخش\s+از\s+گوگل|پخش\s+گوگل|گوگل)\s+", re.I)
 RE_SEARCH_8D = re.compile(
@@ -256,13 +259,64 @@ def is_spotify_url(text):
 
 def extract_first_url(text):
     m = RE_FIRST_URL.search(text or "")
-    return m.group(0).strip() if m else None
+    if not m:
+        return None
+    raw = m.group(0).strip()
+    return re.sub(r"^https?://", lambda x: x.group(0).lower(), raw, flags=re.I)
 
 
 def _safe_filename(name, fallback="audio.mp3"):
     raw = Path(str(name or "").replace("\\", "/")).name
     cleaned = RE_SAFE_NAME.sub("_", raw).strip("._ ")
     return cleaned[:100] if cleaned else fallback
+
+
+def _clean_display_filename(title, fallback="Music"):
+    """ساخت نام تمیز و خوانا برای فایل ارسالی در چت (بدون پیشوند سیستمی و با حفظ فاصله‌ها)."""
+    raw = str(title or "").replace("\\", " ").replace("/", " ")
+    raw = re.sub(r'[<>:"|?*\x00-\x1f]+', " ", raw)
+    raw = re.sub(r"\s+", " ", raw).strip(" ._")
+    if raw.lower().endswith(".mp3"):
+        raw = raw[:-4].strip(" ._")
+    return (raw[:90] if raw else fallback) + ".mp3"
+
+
+def _split_artist_title(full_title):
+    """جداسازی خواننده و عنوان آهنگ برای ثبت در تگ ID3 فایل ارسالی (حذف «هنرمند ناشناس»)."""
+    clean = re.sub(r"\s+", " ", str(full_title or "").strip())
+    default_artist = os.getenv("CHANNEL_ID", "").strip() or os.getenv("CREATOR_NAME", "").strip() or "Music Bot"
+    for sep in (" - ", " – ", " — ", " | "):
+        if sep in clean:
+            left, right = [x.strip() for x in clean.split(sep, 1)]
+            if left and right:
+                return left[:80], right[:120]
+    return default_artist[:80], (clean[:120] or "Music")
+
+
+def _tag_mp3_copy_fast(src_path, dst_path, title):
+    """ثبت سریع تگ ID3 (عنوان و خواننده) با Stream Copy بدون Re-encode (زیر ۵۰ میلی‌ثانیه)."""
+    artist_tag, title_tag = _split_artist_title(title)
+    if shutil.which("ffmpeg"):
+        cmd = [
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-i", str(src_path),
+            "-map", "0:a:0", "-c:a", "copy",
+            "-id3v2_version", "3",
+            "-metadata", f"title={title_tag}",
+            "-metadata", f"artist={artist_tag}",
+            str(dst_path),
+        ]
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+            if proc.returncode == 0 and os.path.isfile(dst_path) and os.path.getsize(dst_path) > 1024:
+                return dst_path
+        except Exception:
+            pass
+    try:
+        os.link(src_path, dst_path)
+    except OSError:
+        shutil.copy2(src_path, dst_path)
+    return dst_path
 
 
 def to_plain_dict(obj):
@@ -426,6 +480,11 @@ def build_progress_text(title, source, elapsed, duration, status="در حال پ
     channel = os.getenv("CHANNEL_ID", "").strip()
     ch_line = f"\n📢 کانال رسمی: {channel}" if channel else ""
     dur_label = format_time(duration) if duration and duration > 0 else "LIVE"
+    timeline_line = (
+        f"{format_time(elapsed)} {prog_bar} 🔴 LIVE"
+        if (is_radio and not duration)
+        else f"{format_time(elapsed)} {prog_bar} {dur_label} ({pct}%)"
+    )
 
     return (
         f"🎧 𝗡𝗼𝘄 𝗣𝗹𝗮𝘆𝗶𝗻𝗴\n"
@@ -440,7 +499,7 @@ def build_progress_text(title, source, elapsed, duration, status="در حال پ
         f"🥁 بیس: {bass_bar} {bass_pct}%\n"
         f"✨ تریبل: {treble_bar} {treble_pct}%\n"
         f"{DIV}\n"
-        f"{format_time(elapsed)} {prog_bar} {dur_label} ({pct}%)\n"
+        f"{timeline_line}\n"
         f"⇄   ◃◃   ||   ▹▹   ↻"
         f"{ch_line}"
     )
@@ -536,7 +595,7 @@ HELP_TEXT = f"""🎧 𝗠𝘂𝘀𝗶𝗰 𝗕𝗼𝘁 • راهنمای دست
 ┊ ریست صدا
 
 📻 رادیو آنلاین (۱۰۴ شبکه صداوسیما + خارجی)
-┊ لیست رادیو (۱۰۴ شبکه) | رادیو استانی | رادیو نما | رادیو خارجی
+┊ لیست رادیو (۱۰۴ شبکه) | رادیو استانی | رادیو نما | رادیو فارسی آنلاین | رادیو خارجی
 ┊ سرچ رادیو + نام یا ژانر (جوان، ورزش، لوفای...)
 ┊ پخش رادیو + شماره (۱ تا ۱۰۴) / نام / لینک (یا ریپلای)
 ┊ افزودن رادیو نام ایستگاه | لینک (ادمین)
@@ -591,23 +650,18 @@ async def _try_vc_method(vc_conn, names):
 
 
 async def _send_audio_background(client, chat_guid, file_path, title):
-    """ارسال غیرمسدودکننده فایل MP3 با نام واقعی آهنگ و تأخیر ۲ ثانیه‌ای برای جلوگیری از لگ شروع ویس‌چت."""
-    upload_path = str(file_path)
-    temp_alias = None
+    """ارسال غیرمسدودکننده فایل MP3 با نام تمیز خود آهنگ و تگ ID3 واقعی (بدون پیشوند send_ و بدون هنرمند ناشناس)."""
+    src_path = str(file_path)
+    temp_dir = None
     try:
         await asyncio.sleep(2.0)
-        if not os.path.isfile(upload_path):
+        if not os.path.isfile(src_path):
             return
-        safe_title = _safe_filename(f"{title or 'music'}.mp3", fallback="music.mp3")
-        if not safe_title.lower().endswith(".mp3"):
-            safe_title += ".mp3"
-        cand_alias = os.path.join(DOWNLOAD_DIR, f"send_{int(time.time() * 1000) % 10000}_{safe_title}")
-        try:
-            os.link(upload_path, cand_alias)
-            temp_alias = cand_alias
-            upload_path = cand_alias
-        except OSError:
-            pass
+        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+        temp_dir = tempfile.mkdtemp(prefix="snd_", dir=DOWNLOAD_DIR)
+        clean_name = _clean_display_filename(title, fallback="Music")
+        upload_path = os.path.join(temp_dir, clean_name)
+        await asyncio.to_thread(_tag_mp3_copy_fast, src_path, upload_path, title)
         sent = await asyncio.wait_for(
             client.send_music(chat_guid, upload_path, caption=f"🎵 {title}"),
             timeout=30,
@@ -618,11 +672,8 @@ async def _send_audio_background(client, chat_guid, file_path, title):
     except Exception as send_err:
         print("Send Music Error:", send_err, flush=True)
     finally:
-        if temp_alias and os.path.exists(temp_alias):
-            try:
-                os.unlink(temp_alias)
-            except OSError:
-                pass
+        if temp_dir and os.path.isdir(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def _cleanup_radio_resources(proc=None, cleanup_paths=None, prefetch_task=None, relay_token=None):
@@ -733,8 +784,16 @@ async def _on_track_finished(client, chat_guid, reply, finished_track, prefetche
 
 async def live_progress_updater(client, chat_guid, reply, message_id, title, source, duration, base_offset=0):
     p = get_player(chat_guid)
-    last_rendered = ""
     finished_track = dict(p.current) if p.current else None
+    _init_is_radio = bool((finished_track or {}).get("is_radio"))
+    last_rendered = build_progress_text(
+        title,
+        source,
+        base_offset,
+        0 if _init_is_radio else duration,
+        status=("پخش زنده رادیو 📻" if _init_is_radio else "در حال پخش ▶️"),
+        chat_guid=chat_guid,
+    )
     try:
         while True:
             state = ACTIVE_TASKS.get(chat_guid)
@@ -1244,10 +1303,27 @@ def _format_irib_list_lines(stations, header="◄ لیست رادیو 〔 📻 �
 
 
 async def play_irib_station(client, chat_guid, reply, station, silent_errors=False):
-    """پخش زنده هر یک از ۱۰۴ شبکه رادیو و رادیو نما با کشف خودکار لینک سالم از ایران‌صدا و Radio-Browser."""
+    """پخش زنده هر یک از ۱۰۴ شبکه رادیو و رادیو نما (ابتدا اتصال فوری به لینک مستقیم/پیش‌فرض، سپس آینه‌ها)."""
     title = station.get("title") or "رادیو ایران"
     genre = station.get("genre") or ("رادیو نما 📺" if station.get("kind") == "nama" else "صداوسیما 🇮🇷")
     country = station.get("country") or "Iran"
+
+    direct_url = (station.get("url") or "").strip()
+    if direct_url:
+        direct_url = re.sub(r"^https?://", lambda x: x.group(0).lower(), direct_url, flags=re.I)
+        ok_direct = await play_radio_stream(
+            client,
+            chat_guid,
+            reply,
+            direct_url,
+            title=title,
+            genre=genre,
+            country=country,
+            bitrate=station.get("bitrate") or 128,
+            silent_errors=True,
+        )
+        if ok_direct:
+            return True
 
     try:
         candidate_urls = await asyncio.wait_for(
@@ -1255,7 +1331,9 @@ async def play_irib_station(client, chat_guid, reply, station, silent_errors=Fal
             timeout=14,
         )
     except Exception:
-        candidate_urls = [station["url"]] if station.get("url") else []
+        candidate_urls = []
+    if direct_url:
+        candidate_urls = [u for u in candidate_urls if u != direct_url]
 
     if not candidate_urls:
         if not silent_errors:
@@ -1263,7 +1341,7 @@ async def play_irib_station(client, chat_guid, reply, station, silent_errors=Fal
             await reply(f"✕ لینک استریم فعالی برای «{title}» پیدا نشد.{hint}")
         return False
 
-    urls_to_try = candidate_urls[:6]
+    urls_to_try = candidate_urls[:10]
     for idx_u, stream_u in enumerate(urls_to_try):
         is_last = idx_u == len(urls_to_try) - 1
         ok = await play_radio_stream(
@@ -1524,15 +1602,46 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         p.last_search[user_guid] = stations
         return await reply(_format_radio_list_lines("🌍 ایستگاه‌های رادیو خارجی 24/7", stations))
 
+    if t in ("رادیو بدون پروکسی", "رادیو فارسی آنلاین", "رادیو فارسی زنده", "رادیو آنلاین فارسی"):
+        await reply("📻 در حال دریافت ایستگاه‌های فارسی زنده و بدون نیاز به پروکسی ...")
+        stations = await asyncio.to_thread(get_persian_radio_stations, 15, db.get_custom_radios())
+        if not stations:
+            return await reply("✕ ایستگاه فارسی فعالی پیدا نشد؛ می‌توانید از «رادیو خارجی» یا «سرچ رادیو» استفاده کنید.")
+        p.last_search[user_guid] = stations
+        return await reply(_format_radio_list_lines("🇮🇷 ایستگاه‌های فارسی زنده (بدون نیاز به پروکسی)", stations))
+
+    if t.startswith("تست رادیو"):
+        if not db.is_admin(user_guid):
+            return await reply("⛔️ این دستور فقط برای مالک و ادمین مجاز است.")
+        q_rad = t[len("تست رادیو"):].strip() or "1"
+        st = get_irib_station_by_id(int(q_rad), custom_stations=db.get_custom_radios()) if q_rad.isdigit() else None
+        if not st:
+            matches = match_irib_stations(q_rad, custom_stations=db.get_custom_radios(), max_results=1)
+            st = matches[0] if matches else None
+        if not st:
+            return await reply("⚠️ ایستگاهی با این شماره یا نام در لیست ۱ تا ۱۰۴ پیدا نشد.")
+        await reply(f"🧪 در حال تست اتصال بدون پروکسی برای «{st['title']}» ...")
+        res = await asyncio.to_thread(test_irib_station_connectivity, st, db.get_custom_radios())
+        lines = [
+            f"📻 نتیجه تست «{st['title']}»",
+            DIV,
+            f"◉ تعداد لینک‌های بررسی‌شده: {len(res['details'])} از {res['total_candidates']}",
+            f"◉ وضعیت اتصال: {'متصل بدون پروکسی ✅' if res['working_url'] else 'مسدود/ناموفق روی IP فعلی ✕'}",
+            DIV,
+        ]
+        lines.extend(res["details"] or ["هیچ لینک کاندیدایی پیدا نشد."])
+        return await reply("\n".join(lines))
+
     if RE_ADD_RADIO.match(t):
         if not db.is_admin(user_guid):
             return await reply("⛔️ افزودن ایستگاه رادیویی فقط برای مالک و ادمین مجاز است.")
         payload = RE_ADD_RADIO.sub("", t).strip()
         if "|" in payload:
             r_name, r_url = [x.strip() for x in payload.split("|", 1)]
+            r_url = re.sub(r"^https?://", lambda x: x.group(0).lower(), r_url, flags=re.I)
         else:
             r_url = extract_first_url(payload) or ""
-            r_name = payload.replace(r_url, "").strip(" -|:") if r_url else ""
+            r_name = re.sub(re.escape(r_url), "", payload, flags=re.I).strip(" -|:") if r_url else ""
         if not r_name or not r_url or not r_url.startswith(("http://", "https://")):
             return await reply("⚠️ فرمت صحیح:\nافزودن رادیو نام ایستگاه | https://stream-url")
         db.add_custom_radio(r_name, r_url)
@@ -2470,7 +2579,7 @@ class KeepAliveHandler(BaseHTTPRequestHandler):
             relays_count = len(RADIO_RELAYS)
         payload = {
             "status": "ok",
-            "version": "v2.12_studio_railway",
+            "version": "v2.15_clean_meta",
             "uptime_sec": int(time.time() - BOT_START_TS),
             "active_playbacks": len(ACTIVE_TASKS),
             "active_radio_relays": relays_count,
