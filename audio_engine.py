@@ -1,10 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+import base64
+import gc
 import gzip
 import hashlib
 import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -14,12 +17,19 @@ import urllib.parse
 import urllib.request
 import yt_dlp
 
-os.makedirs("downloads", exist_ok=True)
-print("[AudioEngine] Loaded v2.4_parssource_v2", flush=True)
+IS_RAILWAY = bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PROJECT_ID") or os.getenv("RAILWAY_SERVICE_ID"))
+DOWNLOAD_DIR = (
+    os.getenv("DOWNLOAD_DIR", "").strip()
+    or ("/tmp/yyrz_downloads" if IS_RAILWAY else "downloads")
+)
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+print(f"[AudioEngine] Loaded v2.6_railway (dir={DOWNLOAD_DIR}, railway={IS_RAILWAY})", flush=True)
 
 DEFAULT_AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "320k").strip() or "320k"
-MAX_CACHED_DOWNLOADS = max(2, int(os.getenv("MAX_CACHED_DOWNLOADS", "8") or 8))
-COOKIES_FILE = "cookies.txt"
+FFMPEG_THREADS = str(max(1, min(8, int(os.getenv("FFMPEG_THREADS", "2") or 2))))
+MAX_CACHED_DOWNLOADS = max(2, int(os.getenv("MAX_CACHED_DOWNLOADS", "6" if IS_RAILWAY else "8") or 6))
+_DEFAULT_COOKIES_PATH = "/tmp/yyrz_cookies.txt" if IS_RAILWAY else "cookies.txt"
+COOKIES_FILE = os.getenv("COOKIES_FILE", _DEFAULT_COOKIES_PATH).strip() or _DEFAULT_COOKIES_PATH
 
 UA_DESKTOP = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -41,7 +51,7 @@ _RE_DIRECT_AUDIO_EXT = re.compile(r"\.(?:mp3|m4a|ogg|opus|wav|flac|aac)(?:\?|$)"
 
 _CACHE_LOCK = threading.Lock()
 _STATE_LOCK = threading.Lock()
-_HARD_TIMEOUT_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="audio_dl")
+_HARD_TIMEOUT_POOL = ThreadPoolExecutor(max_workers=max(2, min(8, int(os.getenv("DOWNLOAD_WORKERS", "4") or 4))), thread_name_prefix="audio_dl")
 
 _YT_SEARCH_CACHE = {}
 _GOOGLE_SEARCH_CACHE = {}
@@ -108,8 +118,9 @@ def get_audio_duration(file_path):
         return 0
 
 
-def cleanup_downloads(folder="downloads", max_files=None, max_age_seconds=3600, keep_paths=None):
+def cleanup_downloads(folder=None, max_files=None, max_age_seconds=3600, keep_paths=None):
     """پاک‌سازی سریع فایل‌های قدیمی پوشه downloads با os.scandir (بدون حذف فایل‌های فعال)."""
+    folder = folder or DOWNLOAD_DIR
     if not os.path.isdir(folder):
         return 0
     if max_files is None:
@@ -148,6 +159,8 @@ def cleanup_downloads(folder="downloads", max_files=None, max_age_seconds=3600, 
                 removed += 1
             except OSError:
                 pass
+    if removed:
+        gc.collect()
     return removed
 
 
@@ -299,18 +312,47 @@ def _run_with_hard_timeout(fn, timeout_sec=None):
         raise TimeoutError(f"مهلت اجرا ({timeout_sec}s) تمام شد.") from exc
 
 
+_COOKIES_ENV_HASH = ""
+
+
 def _ensure_cookies_file():
-    env_cookies = (
-        os.getenv("COOKIES_TXT")
-        or os.getenv("YOUTUBE_COOKIES")
-        or os.getenv("COOKIES")
-        or ""
-    ).strip()
-    if env_cookies and not (os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0):
+    """تأمین فایل کوکی یوتیوب از COOKIES_TXT_B64، COOKIES_TXT یا مسیر /data/cookies.txt."""
+    global _COOKIES_ENV_HASH, COOKIES_FILE
+    b64_cookies = (os.getenv("COOKIES_TXT_B64") or os.getenv("YOUTUBE_COOKIES_B64") or "").strip()
+    env_cookies = ""
+    if b64_cookies:
+        try:
+            env_cookies = base64.b64decode(b64_cookies).decode("utf-8", errors="ignore").strip()
+        except Exception as e:
+            print(f"[Cookies] Base64 decode failed: {e}", flush=True)
+    if not env_cookies:
+        env_cookies = (
+            os.getenv("COOKIES_TXT")
+            or os.getenv("YOUTUBE_COOKIES")
+            or os.getenv("COOKIES")
+            or ""
+        ).strip()
+        if "\\n" in env_cookies and "\n" not in env_cookies:
+            env_cookies = env_cookies.replace("\\n", "\n")
+
+    if env_cookies:
+        h = _stable_id(env_cookies, 16)
         with _STATE_LOCK:
-            if not (os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0):
+            if _COOKIES_ENV_HASH != h or not (os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0):
+                parent = os.path.dirname(os.path.abspath(COOKIES_FILE))
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
                 with open(COOKIES_FILE, "w", encoding="utf-8") as f:
                     f.write(env_cookies + "\n")
+                _COOKIES_ENV_HASH = h
+        return
+
+    # fallback به فایل کوکی موجود در /data یا پوشه پروژه
+    if not (os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0):
+        for cand in ("/data/cookies.txt", "cookies.txt"):
+            if os.path.exists(cand) and os.path.getsize(cand) > 0:
+                COOKIES_FILE = cand
+                break
 
 
 def _get_configured_proxy():
@@ -424,7 +466,7 @@ def convert_video_to_mp3(video_path, mp3_path=None, bitrate=None):
 
     def _build(out_file):
         return [
-            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "0",
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS,
             "-i", str(video_path), "-vn",
             "-af", "aresample=48000:async=1:first_pts=0,highpass=f=25,alimiter=limit=0.95:attack=5:release=50",
             "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "7",
@@ -464,7 +506,7 @@ def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, 
     br = str(bitrate or DEFAULT_AUDIO_BITRATE)
 
     def _build(out_file):
-        cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "0"]
+        cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS]
         if seek_sec and seek_sec > 0:
             cmd += ["-ss", str(seek_sec)]
         cmd += [
@@ -487,7 +529,7 @@ def apply_8d_ffmpeg(input_file, output_file=None, bitrate=None):
 
     def _build(out_file):
         return [
-            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "0",
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS,
             "-i", str(input_file), "-vn",
             "-af", (
                 "highpass=f=25,apulsator=mode=sine:hz=0.125:amount=0.85,"
@@ -621,8 +663,8 @@ def download_via_gfw_music(query_or_url, out_path=None):
         duration = int(first.get("duration") or 0)
 
     safe_id = _stable_id(dl_url)
-    raw_file = os.path.join("downloads", f"gfw_m_{safe_id}.raw")
-    dest_mp3 = out_path or os.path.join("downloads", f"gfw_m_{safe_id}_ready.mp3")
+    raw_file = os.path.join(DOWNLOAD_DIR, f"gfw_m_{safe_id}.raw")
+    dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"gfw_m_{safe_id}_ready.mp3")
     if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 10240:
         dur = get_audio_duration(dest_mp3)
         if dur > 0:
@@ -794,7 +836,7 @@ def _is_drm_error(err_text):
 
 def _cleanup_prefix_files(out_prefix):
     try:
-        for entry in os.scandir("downloads"):
+        for entry in os.scandir(DOWNLOAD_DIR):
             if entry.is_file() and entry.name.startswith(out_prefix + "."):
                 _safe_remove(entry.path)
     except OSError:
@@ -814,8 +856,8 @@ def _run_ytdlp_cli(
     match_filter=None,
 ):
     """اجرای yt-dlp در پراسس جداگانه با Kill قطعی و پشتیبانی از ردکردن ترک‌های DRM در جست‌وجو."""
-    os.makedirs("downloads", exist_ok=True)
-    out_tmpl = os.path.join("downloads", f"{out_prefix}.%(ext)s")
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    out_tmpl = os.path.join(DOWNLOAD_DIR, f"{out_prefix}.%(ext)s")
     print_spec = "after_move:%(title)s|||%(duration)s" if ignore_errors else "%(title)s|||%(duration)s"
     cmd = [
         sys.executable, "-m", "yt_dlp",
@@ -855,7 +897,7 @@ def _run_ytdlp_cli(
 
     raw_file = None
     try:
-        for entry in os.scandir("downloads"):
+        for entry in os.scandir(DOWNLOAD_DIR):
             if (
                 entry.is_file()
                 and entry.name.startswith(out_prefix + ".")
@@ -901,7 +943,7 @@ def download_via_ytdlp(youtube_url, out_path=None, max_seconds=18):
     if not target:
         raise RuntimeError("لینک یوتیوب خالی است.")
     vid_id = vid_id or f"yt_{_stable_id(target)}"
-    dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
+    dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"{vid_id}.mp3")
 
     if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 10240:
         dur = get_audio_duration(dest_mp3)
@@ -986,13 +1028,13 @@ def download_via_pytubefix(query_or_url, out_path=None):
             if not stream:
                 continue
             vid = getattr(yt, "video_id", None) or vid_id or f"ptf_{_stable_id(target)}"
-            raw_file = os.path.join("downloads", f"ptf_{vid}.m4a")
-            dest_mp3 = out_path or os.path.join("downloads", f"{vid}.mp3")
+            raw_file = os.path.join(DOWNLOAD_DIR, f"ptf_{vid}.m4a")
+            dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"{vid}.mp3")
             stream_url = getattr(stream, "url", "") or ""
             if stream_url:
                 _download_binary(stream_url, raw_file, timeout=8, retries=1, max_total_seconds=20)
             else:
-                raw_file = stream.download(output_path="downloads", filename_prefix="ptf_")
+                raw_file = stream.download(output_path=DOWNLOAD_DIR, filename_prefix="ptf_")
             mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
             cleanup_downloads(keep_paths=[mp3_path])
             if getattr(yt, "title", None):
@@ -1034,8 +1076,8 @@ def download_parssource_item(item, out_path=None, timeout_sec=22):
     last_err = None
     for dl_url in urls_to_try:
         safe_id = _stable_id(dl_url)
-        raw_file = os.path.join("downloads", f"ps_{safe_id}.raw")
-        dest_mp3 = out_path or os.path.join("downloads", f"ps_{safe_id}_ready.mp3")
+        raw_file = os.path.join(DOWNLOAD_DIR, f"ps_{safe_id}.raw")
+        dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"ps_{safe_id}_ready.mp3")
         if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 10240:
             dur = get_audio_duration(dest_mp3)
             if dur > 0:
@@ -1067,8 +1109,8 @@ def download_parssource_item(item, out_path=None, timeout_sec=22):
             extracted = _extract_mp3_from_webpage(page_url, timeout=8)
             if extracted and extracted not in urls_to_try:
                 safe_id = _stable_id(extracted)
-                raw_file = os.path.join("downloads", f"ps_{safe_id}.raw")
-                dest_mp3 = out_path or os.path.join("downloads", f"ps_{safe_id}_ready.mp3")
+                raw_file = os.path.join(DOWNLOAD_DIR, f"ps_{safe_id}.raw")
+                dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"ps_{safe_id}_ready.mp3")
                 try:
                     if _download_binary(extracted, raw_file, headers={"Referer": page_url}, timeout=12, retries=1, max_total_seconds=timeout_sec):
                         mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
@@ -1113,7 +1155,7 @@ def download_via_soundcloud_ytdlp(query_or_url, out_path=None, timeout_sec=22):
         raise RuntimeError("نام آهنگ خالی است.")
 
     safe_id = _stable_id(clean_q.lower())
-    dest_mp3 = out_path or os.path.join("downloads", f"sc_{safe_id}_ready.mp3")
+    dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"sc_{safe_id}_ready.mp3")
     if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 10240:
         dur = get_audio_duration(dest_mp3)
         if dur > 0:
@@ -1156,7 +1198,7 @@ def _download_youtube_url_internal(target_yt, out_path=None, fallback_query=None
     """دانلود لایه‌ای از لینک یوتیوب (کش -> yt-dlp -> pytubefix) با مدیریت Cooldown."""
     global _LAST_WORKING_YT_LAYER
     clean_yt, vid_id = _canonical_youtube_url(target_yt)
-    cached_mp3 = out_path or (os.path.join("downloads", f"{vid_id}.mp3") if vid_id else None)
+    cached_mp3 = out_path or (os.path.join(DOWNLOAD_DIR, f"{vid_id}.mp3") if vid_id else None)
     if cached_mp3 and os.path.exists(cached_mp3) and os.path.getsize(cached_mp3) > 10240:
         dur = get_audio_duration(cached_mp3)
         if dur > 0:
@@ -1449,8 +1491,8 @@ def download_from_google_result(url, title="", query="", out_path=None):
         raise RuntimeError("این نتیجه صفحه وب است، نه فایل صوتی مستقیم؛ لینک دانلود رسمی را باز کنید.")
 
     safe_id = _stable_id(target_url)
-    raw_file = os.path.join("downloads", f"gweb_{safe_id}.audio")
-    dest_mp3 = out_path or os.path.join("downloads", f"gweb_{safe_id}_ready.mp3")
+    raw_file = os.path.join(DOWNLOAD_DIR, f"gweb_{safe_id}.audio")
+    dest_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"gweb_{safe_id}_ready.mp3")
     if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 10240:
         dur = get_audio_duration(dest_mp3)
         if dur > 0:
@@ -1965,8 +2007,8 @@ def download_8d_audio(query_or_url, out_path=None, fallback_query=None, alt_urls
             dl_url = _extract_media_url(data)
             if dl_url:
                 sid = _stable_id(dl_url)
-                raw_file = os.path.join("downloads", f"8d_raw_{sid}.mp3")
-                out_mp3 = out_path or os.path.join("downloads", f"8d_{sid}.mp3")
+                raw_file = os.path.join(DOWNLOAD_DIR, f"8d_raw_{sid}.mp3")
+                out_mp3 = out_path or os.path.join(DOWNLOAD_DIR, f"8d_{sid}.mp3")
                 if _download_binary(dl_url, raw_file, timeout=12, retries=1, max_total_seconds=25):
                     mp3_8d = convert_video_to_mp3(raw_file, out_mp3)
                     cleanup_downloads(keep_paths=[mp3_8d])
@@ -1994,7 +2036,7 @@ def download_8d_audio(query_or_url, out_path=None, fallback_query=None, alt_urls
         if not (_RE_DIRECT_AUDIO_EXT.search(u.lower()) or "api.gfwdev.ir/music/download/" in u.lower() or "parssource" in u.lower()):
             continue
         sid = _stable_id(u)
-        raw_file = os.path.join("downloads", f"sm_raw_{sid}.mp3")
+        raw_file = os.path.join(DOWNLOAD_DIR, f"sm_raw_{sid}.mp3")
         headers = {"Referer": eff_page_url} if eff_page_url else None
         try:
             if _download_binary(u, raw_file, headers=headers, timeout=12, retries=1, max_total_seconds=25):
@@ -2032,9 +2074,10 @@ def download_8d_audio(query_or_url, out_path=None, fallback_query=None, alt_urls
     }
 
 
-# ==================== موتور پخش رادیو زنده (Radio-Browser + ایستگاه‌های منتخب + FFmpeg Relay) ====================
+# ==================== موتور پخش رادیو زنده (Radio-Browser + ایستگاه‌های منتخب + بافر دوگانه ضدقفل) ====================
 RADIO_BITRATE = os.getenv("RADIO_BITRATE", "192k").strip() or "192k"
-RADIO_BUFFER_SECONDS = max(30, min(300, int(os.getenv("RADIO_BUFFER_SECONDS", "90") or 90)))
+RADIO_START_BUFFER_SECONDS = max(8, min(60, int(os.getenv("RADIO_START_BUFFER_SECONDS", "15") or 15)))
+RADIO_BUFFER_SECONDS = max(20, min(180, int(os.getenv("RADIO_BUFFER_SECONDS", "45") or 45)))
 _RADIO_CUSTOM_MIRROR = os.getenv("RADIO_BROWSER_API", "").strip().rstrip("/")
 RADIO_BROWSER_MIRRORS = tuple(
     dict.fromkeys(
@@ -2048,6 +2091,14 @@ RADIO_BROWSER_MIRRORS = tuple(
 )
 
 DEFAULT_RADIO_STATIONS = (
+    {
+        "title": "Radio Javan • رادیو جوان",
+        "url": "https://rj1.rjstream.com",
+        "genre": "Persian Pop / Hit",
+        "country": "Iran / International",
+        "bitrate": 128,
+        "keywords": ("javan", "radio javan", "rj", "جوان", "رادیو جوان", "ایرانی", "فارسی", "پاپ"),
+    },
     {
         "title": "Radio Paradise • Main Mix",
         "url": "https://stream.radioparadise.com/mp3-192",
@@ -2131,6 +2182,8 @@ DEFAULT_RADIO_STATIONS = (
 )
 
 _RADIO_GENRE_ALIASES = {
+    "جوان": ("radio javan", None),
+    "رادیو جوان": ("radio javan", None),
     "ایرانی": ("persian", "IR"),
     "فارسی": ("persian", "IR"),
     "ایران": ("persian", "IR"),
@@ -2227,7 +2280,7 @@ def _format_rb_station(item, next_id):
 
 
 def search_radio_browser(query="", max_results=8, language=None, countrycode=None, tag=None):
-    """جست‌وجوی زنده در دیتابیس جهانی Radio-Browser با Failover بین سرورهای رسمی و کش ۱۰ دقیقه‌ای."""
+    """جست‌وجوی زنده و سریع در دیتابیس جهانی Radio-Browser با Failover و کش ۱۰ دقیقه‌ای."""
     params = {
         "hidebroken": "true",
         "order": "clickcount",
@@ -2249,11 +2302,11 @@ def search_radio_browser(query="", max_results=8, language=None, countrycode=Non
         return [dict(x) for x in cached]
 
     qs = urllib.parse.urlencode(params)
-    headers = {"User-Agent": "YyrzMusicBot/2.2 (+https://github.com)"}
+    headers = {"User-Agent": "YyrzMusicBot/2.5 (+https://github.com)"}
     raw_items = None
     for mirror in RADIO_BROWSER_MIRRORS:
         try:
-            data = _http_get_json(f"{mirror}/json/stations/search?{qs}", headers=headers, timeout=6, retries=1)
+            data = _http_get_json(f"{mirror}/json/stations/search?{qs}", headers=headers, timeout=4, retries=1)
             if isinstance(data, list):
                 raw_items = data
                 break
@@ -2283,7 +2336,7 @@ def search_radio_browser(query="", max_results=8, language=None, countrycode=Non
 
 
 def get_persian_radio_stations(max_results=10, custom_stations=None):
-    """دریافت ایستگاه‌های زنده فارسی و ایرانی (سفارشی + Radio-Browser)."""
+    """دریافت ایستگاه‌های زنده فارسی و ایرانی (سفارشی + رادیو جوان + Radio-Browser)."""
     results, seen = [], set()
 
     for st in (custom_stations or []):
@@ -2303,6 +2356,22 @@ def get_persian_radio_stations(max_results=10, custom_stations=None):
                 "genre": "سفارشی ⭐",
                 "country": "Iran",
                 "bitrate": 0,
+            })
+
+    # اضافه کردن ایستگاه‌های فارسی منتخب داخلی
+    for st in DEFAULT_RADIO_STATIONS:
+        if any(k in st.get("keywords", ()) for k in ("ایرانی", "فارسی")) and st["url"] not in seen:
+            seen.add(st["url"])
+            results.append({
+                "id": len(results) + 1,
+                "title": st["title"],
+                "url": st["url"],
+                "duration": 0,
+                "source": "Radio",
+                "is_radio": True,
+                "genre": st.get("genre") or "Persian",
+                "country": st.get("country") or "Iran",
+                "bitrate": int(st.get("bitrate") or 0),
             })
 
     for kwargs in ({"language": "persian"}, {"countrycode": "IR"}, {"tag": "persian"}):
@@ -2377,7 +2446,7 @@ def search_radio_stations(query="", max_results=8, custom_stations=None):
                 "bitrate": int(st.get("bitrate") or 0),
             })
 
-    # ۳) جست‌وجوی زنده در Radio-Browser با ترجمه هوشمند ژانرهای فارسی
+    # ۳) جست‌وجوی زنده در Radio-Browser با ترجمه هوشمند ژانرها و نام‌های فارسی
     if len(results) < int(max_results):
         alias = _RADIO_GENRE_ALIASES.get(low_q)
         rb_calls = []
@@ -2387,6 +2456,8 @@ def search_radio_stations(query="", max_results=8, custom_stations=None):
                 rb_calls.append({"language": tag_or_lang})
                 if cc:
                     rb_calls.append({"countrycode": cc})
+            elif " " in tag_or_lang or tag_or_lang == "javan":
+                rb_calls.append({"query": tag_or_lang})
             else:
                 rb_calls.append({"tag": tag_or_lang})
                 rb_calls.append({"query": tag_or_lang})
@@ -2431,8 +2502,8 @@ def _parse_radio_playlist_text(text, base_url=""):
     return None
 
 
-def resolve_radio_stream(url, timeout=8, _depth=0):
-    """اعتبارسنجی و استخراج لینک نهایی استریم رادیو (پشتیبانی از ریدایرکت، .pls، .m3u و متادیتای ICY)."""
+def resolve_radio_stream(url, timeout=6, _depth=0):
+    """اعتبارسنجی سریع و استخراج لینک نهایی استریم رادیو (ریدایرکت، .pls، .m3u و متادیتای ICY)."""
     target = (url or "").strip()
     if not target.startswith(("http://", "https://")):
         raise RuntimeError("لینک استریم رادیو معتبر نیست (باید با http یا https شروع شود).")
@@ -2451,17 +2522,18 @@ def resolve_radio_stream(url, timeout=8, _depth=0):
             final_url = resp.geturl() or target
             ctype = (resp.headers.get("Content-Type") or "").lower()
             icy_name = (resp.headers.get("icy-name") or resp.headers.get("Icy-Name") or "").strip()
-            sample = resp.read(4096)
 
-            is_hls = ".m3u8" in final_url.lower() or "mpegurl" in ctype and b"#EXT-X-" in sample
-            is_playlist = (
-                not is_hls
-                and (
-                    final_url.lower().split("?")[0].endswith((".pls", ".m3u", ".xspf"))
-                    or any(k in ctype for k in ("audio/x-scpls", "audio/x-mpegurl", "application/pls"))
-                    or sample.lstrip().startswith(b"[playlist]")
-                )
+            is_hls = ".m3u8" in final_url.lower() or ("mpegurl" in ctype)
+            is_playlist_hint = (
+                final_url.lower().split("?")[0].endswith((".pls", ".m3u", ".xspf"))
+                or any(k in ctype for k in ("audio/x-scpls", "audio/x-mpegurl", "application/pls"))
             )
+            # فقط به اندازه نیاز می‌خوانیم تا روی استریم‌های زنده معطل نشود
+            read_size = 4096 if (is_playlist_hint or is_hls) else 512
+            sample = resp.read(read_size)
+
+            is_hls = is_hls and (b"#EXT-X-" in sample or ".m3u8" in final_url.lower())
+            is_playlist = not is_hls and (is_playlist_hint or sample.lstrip().startswith(b"[playlist]"))
             if is_playlist:
                 extracted = _parse_radio_playlist_text(sample.decode("utf-8", errors="ignore"), base_url=final_url)
                 if extracted and extracted != final_url:
@@ -2479,33 +2551,36 @@ def resolve_radio_stream(url, timeout=8, _depth=0):
 
 
 def start_radio_ffmpeg_relay(stream_url, fifo_path, volume=100, bass=0, treble=0, bitrate=None):
-    """اجرای رله زنده FFmpeg به سمت Named Pipe (FIFO) با اتصال مجدد خودکار و اکولایزر زنده."""
+    """تابع کمکی رله FFmpeg (بدون آپشن‌های ناسازگار با نسخه‌های قدیمی FFmpeg)."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("برنامه ffmpeg روی سرور نصب نیست.")
     af = build_ffmpeg_filter(volume=volume, speed=1.0, bass=bass, treble=treble)
     br = str(bitrate or RADIO_BITRATE)
     cmd = [
-        "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+        "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS,
         "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-        "-rw_timeout", "12000000",
         "-i", str(stream_url),
         "-vn", "-af", af,
         "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "7",
         "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
         "-f", "mp3", str(fifo_path),
     ]
-    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def capture_radio_buffer(stream_url, dest_mp3, seconds=None, volume=100, bass=0, treble=0, bitrate=None):
-    """ضبط یک قطعه زنده از استریم رادیو به‌عنوان لایه پشتیبان در محیط‌هایی که Pipe یا URL مستقیم پشتیبانی نمی‌شود."""
-    dur_sec = max(20, min(300, int(seconds or RADIO_BUFFER_SECONDS)))
+    """ضبط سریع و اتمیک قطعه زنده از استریم رادیو با سقف زمانی قطعی و سازگار با همه نسخه‌های FFmpeg."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("برنامه ffmpeg روی این هاست نصب نیست؛ پخش بافرشده رادیو نیاز به ffmpeg دارد.")
+    dur_sec = max(8, min(180, int(seconds or RADIO_START_BUFFER_SECONDS)))
     af = build_ffmpeg_filter(volume=volume, speed=1.0, bass=bass, treble=treble)
     br = str(bitrate or RADIO_BITRATE)
+    hard_timeout = dur_sec + 18
 
-    def _build(out_file):
+    def _build_with_reconnect(out_file):
         return [
-            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-            "-rw_timeout", "12000000",
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS,
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
             "-i", str(stream_url),
             "-t", str(dur_sec),
             "-vn", "-af", af,
@@ -2514,4 +2589,20 @@ def capture_radio_buffer(stream_url, dest_mp3, seconds=None, volume=100, bass=0,
             str(out_file),
         ]
 
-    return _run_ffmpeg_atomic(_build, dest_mp3, timeout=dur_sec + 25)
+    def _build_compat(out_file):
+        return [
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", FFMPEG_THREADS,
+            "-i", str(stream_url),
+            "-t", str(dur_sec),
+            "-vn", "-af", af,
+            "-codec:a", "libmp3lame", "-b:a", br, "-compression_level", "7",
+            "-ar", "48000", "-ac", "2", "-write_xing", "0", "-id3v2_version", "0",
+            str(out_file),
+        ]
+
+    try:
+        return _run_ffmpeg_atomic(_build_with_reconnect, dest_mp3, timeout=hard_timeout)
+    except RuntimeError as err:
+        if "unrecognized option" in str(err).lower() or "option not found" in str(err).lower():
+            return _run_ffmpeg_atomic(_build_compat, dest_mp3, timeout=hard_timeout)
+        raise
